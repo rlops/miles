@@ -41,6 +41,7 @@ from miles.utils.metric_checker import MetricChecker
 from miles.utils.metric_utils import compute_pass_rate, compute_rollout_step, compute_statistics, dict_add_prefix
 from miles.utils.misc import load_function
 from miles.utils.ray_utils import Box
+from miles.utils.rlix_validation import is_rlix_mode
 from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
 from miles.utils.tracking_utils import init_tracking
 from miles.utils.types import Sample
@@ -975,7 +976,6 @@ class RolloutManager:
         try:
             # Steps 2 + 3: abort + drain.
             self._abort_engines(indices)
-            handles = [self._engines[idx].handle for idx in indices]
             deadline = time.time() + 30.0  # bounded test-side drain; production hardening = M11.5.
             while time.time() < deadline:
                 verdicts = ray.get([h.is_idle.remote() for h in handles])
@@ -1000,7 +1000,7 @@ class RolloutManager:
             # because release_memory_occupation moves persistent
             # token-pool buffers to CPU mid-iteration. The pause API
             # blocks until the scheduler reaches a safe checkpoint.
-            if os.environ.get("RLIX_CONTROL_PLANE") == "rlix":
+            if is_rlix_mode():
                 # F7 (m11-review.review-report.md §2): documented SGLang
                 # /pause_generation API contract:
                 #   - mode="retract" — waits until the SGLang scheduler reaches
@@ -1031,15 +1031,30 @@ class RolloutManager:
                     )
             # Step 4: release memory.
             ray.get([h.release_memory_occupation.remote(tags=None) for h in handles])
-            # Step 5: optional post-sleep VRAM assert.
+            # Step 5: attribution diagnostics. The hard residual gate is
+            # whole-GPU memory.used in RLix; this logs each SGLang engine's
+            # process-resident memory and /server_info accounting so a high
+            # whole-GPU residual can be attributed to SGLang vs non-SGLang
+            # co-tenants (Megatron/Miles/vLLM/orphan processes).
             if post_sleep_vram_threshold_gb is not None:
-                ray.get(
+                observed_resident_gbs = ray.get(
                     [
-                        h.assert_post_sleep_vram_below_threshold.remote(
+                        h.log_post_sleep_residual_diagnostics.remote(
                             threshold_gb=post_sleep_vram_threshold_gb
                         )
                         for h in handles
                     ]
+                )
+                measured = [v for v in observed_resident_gbs if v is not None]
+                logger.info(
+                    "shrink_engines: post-sleep SGLang residual diagnostics "
+                    "process_resident_max=%s GiB per_engine=%s "
+                    "whole_gpu_threshold=%.3f GiB engine_indices=%s "
+                    "(whole-GPU hard gate runs in RLix)",
+                    ("%.3f" % max(measured)) if measured else "n/a",
+                    [None if v is None else round(float(v), 3) for v in observed_resident_gbs],
+                    float(post_sleep_vram_threshold_gb),
+                    indices,
                 )
         except Exception:
             # Reset the abort cache on failure so retry re-aborts new
@@ -1740,7 +1755,7 @@ def start_rollout_servers(args, pg) -> dict[str, RolloutServer]:
             # actually return memory to the OS — which requires
             # enable_memory_saver=True. Force it on under rlix when
             # offload_rollout is set.
-            if args.offload_rollout and os.environ.get("RLIX_CONTROL_PLANE") == "rlix":
+            if args.offload_rollout and is_rlix_mode():
                 needs_offload = True
             overrides = dict(group_cfg.overrides)
             if args.offload_rollout and not needs_offload:

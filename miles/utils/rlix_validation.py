@@ -49,6 +49,31 @@ def is_rlix_mode() -> bool:
     return os.environ.get("RLIX_CONTROL_PLANE") == "rlix"
 
 
+def apply_rlix_offload_defaults(args: Any) -> None:
+    """Force rollout offload on under RLix so SGLang can release VRAM on shrink.
+
+    RLix time-sharing requires ``release_memory_occupation`` to actually return
+    VRAM to the OS, which only happens when each engine launched with
+    ``enable_memory_saver=True`` — and that flag is gated by
+    ``args.offload_rollout`` (see ``backends/sglang_utils/sglang_engine.py``).
+    Forcing it on under RLix means operators don't have to remember
+    ``--offload-rollout``; without it, ``release_memory_occupation`` is a silent
+    no-op and the first ``shrink_engines`` OOMs (M11.1 attempt-5 bug).
+
+    Mutates ``args`` in place to match the surrounding ``miles_validate_args``
+    normalization style. Idempotent: no-op when not in RLix mode or when offload
+    is already enabled. ``offload_train`` is intentionally left untouched — that
+    is a separate train-side knob with its own cost/benefit.
+    """
+    if is_rlix_mode() and not getattr(args, "offload_rollout", False):
+        logger.info(
+            "RLix mode (RLIX_CONTROL_PLANE=rlix): forcing offload_rollout=True so "
+            "SGLang launches with enable_memory_saver and shrink_engines can "
+            "release VRAM for actor_train."
+        )
+        args.offload_rollout = True
+
+
 def _train_devices(args: Any) -> set[int]:
     n_nodes = int(getattr(args, "actor_num_nodes", 1))
     per_node = int(getattr(args, "actor_num_gpus_per_node", 0))
@@ -305,14 +330,6 @@ def assert_rlix_topology(args: Any, sglang_config: Any | None = None) -> None:
             f"infer_device_mapping starting at 0 (got {infer_device_mapping}); "
             f"non-contiguous / custom ordering is a follow-up adapter (F12 / A18)."
         )
-    for engine_index, start in enumerate(range(0, len(infer_device_mapping), per_engine)):
-        group = infer_device_mapping[start : start + per_engine]
-        expected = list(range(group[0], group[0] + per_engine))
-        if group != expected:
-            raise RuntimeError(
-                f"C6-mapping: infer engine {engine_index} must occupy contiguous "
-                f"GPUs in first build; got {group}, expected {expected}"
-            )
 
     # --- C17: RLix mode disables RadixTreeMiddleware (partial_rollout + radix_tree forbidden)
     middleware_paths = getattr(args, "miles_router_middleware_paths", None) or []
@@ -335,9 +352,7 @@ def assert_rlix_topology(args: Any, sglang_config: Any | None = None) -> None:
         )
 
     # --- S2: bucket size <= post-wake free VRAM (NCCL broadcast / cuda_ipc paths)
-    bucket_size_bytes = (
-        int(getattr(args, "miles_model_update_bucket_size_mb", 512) or 512) * 1024 * 1024
-    )
+    bucket_size_bytes = int(args.miles_model_update_bucket_size_mb) * 1024 * 1024
     transport = getattr(args, "model_update_transport", "cuda_ipc")
     has_gpu_staging = _topology_has_non_colocate_engines(args) or transport == "cuda_ipc"
     if has_gpu_staging:
@@ -380,29 +395,10 @@ def assert_rlix_topology(args: Any, sglang_config: Any | None = None) -> None:
     )
 
 
-def assert_partial_overlap_standalone_safe(args: Any) -> None:
-    """Deprecated no-op kept for callsite stability.
-
-    Originally intended to refuse partial-overlap topologies under the
-    standalone entry. Removed because the standalone ``create_placement_groups``
-    path offsets the rollout pool by ``actor_num_nodes * actor_num_gpus_per_node``,
-    so zero-based ``train ⊂ infer`` is also true for valid disjoint
-    standalone configs (e.g. 4 actor GPUs + ``--rollout-num-gpus 8``).
-    Auto-classifying intent from args alone is unsafe; the env-var guard
-    (``RLIX_CONTROL_PLANE=rlix``) is the only reliable signal at the standalone
-    entry. RLix-mode partial-overlap correctness is enforced by
-    :func:`assert_rlix_topology` (C1) inside the RLix entry driver.
-    """
-    # Intentional no-op — see docstring.
-    del args
-    return None
-
-
 __all__ = [
     "is_rlix_mode",
     "train_devices_subset_of_infer",
     "async_generation_enabled",
     "single_updateable_model_and_server",
     "assert_rlix_topology",
-    "assert_partial_overlap_standalone_safe",
 ]
