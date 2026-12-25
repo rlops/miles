@@ -116,7 +116,7 @@ class TestRouterAdmissionLifecycle(unittest.TestCase):
 
     def test_health_check_does_not_probe_disabled_workers_when_zero_active(self):
         router = self._build_router()
-        router._add_worker_internal("http://w1:8000", engine_index=0)
+        router._add_worker_internal("http://w1:8000")
         router._disable_worker_internal("http://w1:8000")
         router._check_worker_health = mock.AsyncMock()
 
