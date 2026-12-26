@@ -28,6 +28,9 @@ EngineState = Literal["shell", "active", "disabling", "offloaded", "loading"]
 
 _DRAIN_TIMEOUT_S = 30.0
 _DRAIN_POLL_S = 0.1
+# Longest wait for one call to an engine. It has to end well before RLix gives up
+# on the whole resize (180s), so that the pool is free again for the shutdown.
+_CALL_TIMEOUT_S = 60.0
 
 
 @dataclasses.dataclass
@@ -241,4 +244,11 @@ class EnginePool:
     @staticmethod
     def _call(infos: list[EngineInfo], method: str, **kwargs) -> list:
         """Run ``method`` on every engine in parallel and wait for all of them."""
-        return ray.get([getattr(info.handle, method).remote(**kwargs) for info in infos])
+        refs = [getattr(info.handle, method).remote(**kwargs) for info in infos]
+        try:
+            return ray.get(refs, timeout=_CALL_TIMEOUT_S)
+        except ray.exceptions.GetTimeoutError as exc:
+            raise RuntimeError(
+                f"{method} did not finish within {_CALL_TIMEOUT_S:.0f}s on engines "
+                f"{[info.engine_index for info in infos]}"
+            ) from exc
