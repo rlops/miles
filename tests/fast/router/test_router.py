@@ -164,7 +164,7 @@ class TestLoadBalancing:
         router.worker_request_counts = {"http://w1:8000": 0}
         router.dead_workers = {"http://w1:8000"}
 
-        with pytest.raises(RuntimeError, match="No healthy workers"):
+        with pytest.raises(RuntimeError, match="No enabled live workers"):
             router._use_url()
 
 
