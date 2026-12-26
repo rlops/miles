@@ -131,6 +131,37 @@ class EnginePool:
         logger.info("[EnginePool] activate_routing: registered router workers engine_indices=%s", indices)
         return indices
 
+    def quiesce_for_sync(self, engine_indices: Iterable[int]) -> list[int]:
+        """Stop routing to the ``active`` engines and abort their requests before a weight sync.
+
+        The engines stay ``active`` and keep their memory. The caller syncs
+        weights next and then calls :meth:`register_router_if_active`. Without
+        this, new requests keep the engine queue non-empty and the sync's
+        ``/flush_cache`` times out. Engines in any other state are skipped.
+        Returns the engine indices that were quiesced.
+        """
+        infos = [info for info in self._infos(engine_indices) if info.state == "active"]
+        if not infos:
+            return []
+        self._call(infos, "unregister_from_router")
+        self._abort_and_drain(infos, op="quiesce_for_sync")
+        return [info.engine_index for info in infos]
+
+    def register_router_if_active(self, engine_indices: Iterable[int]) -> list[int]:
+        """Route to the engines that are ``active`` right now, after a weight sync.
+
+        The state check and the registration happen in one call, so a shrink
+        cannot run between them. Engines in any other state, and unknown
+        indices, are skipped. Returns the engine indices that were registered.
+        """
+        infos = [
+            self._engines[idx]
+            for idx in sorted({int(idx) for idx in engine_indices})
+            if idx in self._engines and self._engines[idx].state == "active"
+        ]
+        self._call(infos, "register_with_router")
+        return [info.engine_index for info in infos]
+
     def finish_init_offload(self, engine_indices: Iterable[int]) -> list[int]:
         """``loading -> offloaded``: park the engines after init, before they were ever routed."""
         infos = self._in_state(engine_indices, "loading")
@@ -156,13 +187,13 @@ class EnginePool:
 
     # -- helpers ---------------------------------------------------------
 
-    def _abort_and_drain(self, infos: list[EngineInfo]) -> None:
+    def _abort_and_drain(self, infos: list[EngineInfo], *, op: str = "shrink_engines") -> None:
         deadline = time.monotonic() + _DRAIN_TIMEOUT_S
         self._call(infos, "abort_all_requests")
         while busy := self._busy(infos):
             if time.monotonic() >= deadline:
                 raise RuntimeError(
-                    f"shrink_engines drain timeout after {_DRAIN_TIMEOUT_S:.0f}s; "
+                    f"{op} drain timeout after {_DRAIN_TIMEOUT_S:.0f}s; "
                     f"still busy: {[info.engine_index for info in busy]}"
                 )
             time.sleep(_DRAIN_POLL_S)

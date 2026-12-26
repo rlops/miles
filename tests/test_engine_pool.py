@@ -187,3 +187,79 @@ def test_shutdown_reaches_every_engine_even_if_one_fails(monkeypatch):
     pool.shutdown_hard()
     assert killed == [engines[0], engines[2]]
     assert pool.get_engine_states([0, 1, 2]) == {0: "shell", 1: "shell", 2: "shell"}
+
+
+# -- weight sync under load (rlix#42) ------------------------------------
+
+
+def test_quiesce_closes_routing_and_drains_but_keeps_the_engine_active():
+    engines = [FakeEngine(late_requests=1), FakeEngine()]
+    pool = EnginePool(engines)
+
+    assert pool.quiesce_for_sync([0]) == [0]
+
+    assert engines[0].calls[:2] == ["unregister_from_router", "abort_all_requests"]
+    assert engines[0].calls.count("abort_all_requests") == 2
+    assert engines[0].running == 0
+    assert "release_memory_occupation" not in engines[0].calls
+    assert "pause_generation" not in engines[0].calls
+    assert engines[1].calls == []
+    assert pool.get_engine_states([0, 1]) == {0: "active", 1: "active"}
+
+
+def test_quiesce_skips_engines_that_are_not_active():
+    engines = [FakeEngine(), FakeEngine()]
+    pool = EnginePool(engines)
+    pool.shrink_engines([0])
+    engines[0].calls.clear()
+
+    assert pool.quiesce_for_sync([0, 1]) == [1]
+    assert engines[0].calls == []
+    assert pool.quiesce_for_sync([]) == []
+
+
+def test_quiesce_drain_timeout_names_the_operation(monkeypatch):
+    monkeypatch.setattr(engine_pool, "_DRAIN_TIMEOUT_S", 0.0)
+    pool = EnginePool([FakeEngine(never_idle=True)])
+    with pytest.raises(RuntimeError, match="quiesce_for_sync drain timeout.*still busy: \\[0\\]"):
+        pool.quiesce_for_sync([0])
+    assert pool.get_engine_states([0]) == {0: "active"}
+
+
+def test_register_router_if_active_only_registers_active_engines():
+    engines = [FakeEngine(), FakeEngine(), FakeEngine()]
+    pool = EnginePool(engines)
+    pool.quiesce_for_sync([0, 1, 2])
+    pool.shrink_engines([0])
+    for engine in engines:
+        engine.calls.clear()
+
+    # Unknown indices are skipped: the caller's view may be older than the pool's.
+    assert pool.register_router_if_active([0, 1, 2, 99]) == [1, 2]
+    assert engines[0].calls == []
+    assert engines[1].calls == engines[2].calls == ["register_with_router"]
+
+
+def test_register_router_if_active_with_nothing_to_do():
+    """RLix calls this with an empty list at startup to check the method exists."""
+    assert EnginePool([FakeEngine()]).register_router_if_active([]) == []
+
+
+def test_register_router_if_active_reports_a_router_failure():
+    pool = EnginePool([FakeEngine(fail=("register_with_router",))])
+    with pytest.raises(RuntimeError, match="register_with_router"):
+        pool.register_router_if_active([0])
+
+
+def test_shrink_after_a_sync_aborts_again():
+    """A sync leaves no state behind that would let a later shrink skip the abort."""
+    engine = FakeEngine()
+    pool = EnginePool([engine])
+    pool.quiesce_for_sync([0])
+    pool.register_router_if_active([0])
+    engine.running = 1
+    engine.calls.clear()
+
+    assert pool.shrink_engines([0]) == [0]
+    assert "abort_all_requests" in engine.calls
+    assert engine.running == 0
