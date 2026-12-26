@@ -787,7 +787,7 @@ class MegatronTrainRayActor(TrainRayActor):
           - ``timeout_s``: float (currently advisory; bounded
             asyncio.wait_for is enforced by service.sync_selected_workers).
           - ``target_handles``: dict[engine_index, ray_actor_handle]
-            populated by service from manager.get_engine_handles.
+            populated by service from engine_pool.get_engine_handles.
           - ``cpu_serialize_local_ranks``: set[int] — engine indices that
             receive via the cpu_serialize tmpfs path.
           - ``broadcast_local_ranks``: set[int] — engine indices that

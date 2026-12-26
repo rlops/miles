@@ -377,7 +377,7 @@ class SGLangEngine(RayActor):
     def register_with_router(self) -> None:
         """M11.2 Option β: post /add_worker to the local router on demand.
 
-        Called by ``RolloutManager.activate_routing`` for engines that
+        Called by ``EnginePool.activate_routing`` for engines that
         skipped router registration during ``_init_normal`` (because
         ``MILES_INIT_DEFER_ADD_WORKER=1`` was set). **Raises** on
         non-2xx so the caller can abort the wake cycle rather than mark
@@ -399,29 +399,29 @@ class SGLangEngine(RayActor):
             url, r.status_code,
         )
 
-    def unregister_from_router(self) -> None:
+    def unregister_from_router(self) -> int:
         """M11.2 Option β / 3f: post /disable_worker before memory release.
 
-        Called by ``RolloutManager.shrink_engines`` ahead of
+        Called by ``EnginePool.shrink_engines`` ahead of
         ``release_memory_occupation`` so the router admission is closed
         before VRAM is dropped. **Raises** on non-2xx so the caller
         aborts the release sequence rather than free GPU memory while
         the router can still dispatch to this URL (Codex Phase 3 review
         HIGH).
 
-        No-op for non-rank-0 / no-router engines (returns silently).
+        Returns how many requests the router still has in flight to this
+        engine. Safe to call again to poll that number.
+
+        No-op for non-rank-0 / no-router engines (returns 0).
         """
         if self.node_rank != 0 or not self.router_ip or not self.router_port:
-            return
+            return 0
         url = f"http://{self.server_host}:{self.server_port}"
         r = requests.post(
             f"http://{self.router_ip}:{self.router_port}/disable_worker?url={url}"
         )
         r.raise_for_status()
-        logger.info(
-            "[sglang_engine] unregister_from_router OK url=%s status=%d",
-            url, r.status_code,
-        )
+        return int(r.json()["inflight"])
 
     def _make_request(self, endpoint: str, payload: dict | None = None):
         """Make a POST request to the specified endpoint with the given payload.
@@ -625,7 +625,7 @@ class SGLangEngine(RayActor):
         )
 
     # ------------------------------------------------------------------
-    # F1 RLix-mode sleep/wake helpers (used by F2 RolloutManager.shrink_engines)
+    # F1 RLix-mode sleep/wake helpers (used by F2 EnginePool.shrink_engines)
     # ------------------------------------------------------------------
 
     def is_idle(self, timeout_s: float = 5.0) -> bool:
@@ -681,7 +681,7 @@ class SGLangEngine(RayActor):
         """POST ``/abort_request {"abort_all": true}`` to drain the engine.
 
         Used by F2 abort-drain-sleep ordering: admission close →
-        ``_abort_engines`` → drain via ``is_idle`` →
+        abort → drain via ``is_idle`` →
         ``release_memory_occupation`` → post-sleep VRAM assert. Returns the
         SGLang JSON response so the caller can log the count of aborted reqs.
         """
@@ -1107,7 +1107,7 @@ class SGLangEngine(RayActor):
         inflight requests pick up the new weights on next prefill (the
         actual ``update_weight_version`` publish happens later via
         :meth:`update_weight_version` driven by
-        ``RolloutManager.set_weight_version``).
+        ``EnginePool.set_weight_version``).
         """
         if self.node_rank != 0:
             return {}

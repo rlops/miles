@@ -7,7 +7,7 @@ import random
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Literal
+from typing import Any
 
 import numpy as np
 import ray
@@ -47,64 +47,13 @@ from miles.utils.tracking_utils import init_tracking
 from miles.utils.types import Sample
 
 from ..utils.metric_utils import has_repetition
+from .engine_pool import EnginePool
 from .utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
-
-
-# ---------------------------------------------------------------------------
-# F2 EngineInfo — RLix-mode 5-state machine (single source of truth)
-# ---------------------------------------------------------------------------
-
-# State semantics (plan §F2 / scope F24):
-#   - "shell"      : construction / pre-init slot reserved. No Ray actor, no SGLang
-#                    server, no GPU. ``bundle_index`` / ``gpu_ids`` / ``placement``
-#                    are populated; the only thing missing is the actor handle.
-#                    INIT transitions ``shell → loading`` via expand_engines (full
-#                    INIT only, iter 5).
-#   - "active"     : engine is serving traffic (router has admitted it,
-#                    weight version is set). Default state under standalone
-#                    full-init.
-#   - "disabling"  : router admission has been closed; abort-drain-sleep is in
-#                    progress. Transitions to ``offloaded`` after
-#                    release_memory_occupation completes.
-#   - "offloaded"  : engine actor is alive but its SGLang server has released
-#                    weights / KV / cuda_graph. Runtime expand transitions
-#                    ``offloaded → loading`` via wake_up + selective sync.
-#   - "loading"    : either INIT (post-create, pre-finish_init_offload) or
-#                    runtime (post-wake_up, pre-activate_routing). Transitions
-#                    to ``offloaded`` (INIT) or ``active`` (runtime) once
-#                    finish_init_offload / activate_routing completes.
-EngineState = Literal["shell", "active", "disabling", "offloaded", "loading"]
-
-
-@dataclasses.dataclass
-class EngineInfo:
-    """Per-engine metadata for the RolloutManager state machine.
-
-    The ``handle`` may be ``None`` only in the ``shell`` state. ``bundle_index``,
-    ``gpu_ids``, and ``node_rank`` are populated for every state including
-    ``shell`` (so RLix-mode INIT-time placement is fully described before any
-    actor is created).
-    """
-
-    engine_index: int
-    state: EngineState
-    handle: Any | None = None
-    bundle_index: int | None = None
-    gpu_ids: tuple[int, ...] = ()
-    node_rank: int = 0
-
-    def is_shell(self) -> bool:
-        return self.state == "shell"
-
-    def is_alive(self) -> bool:
-        """True iff a Ray actor handle exists (state in {active, disabling,
-        offloaded, loading})."""
-        return self.state != "shell" and self.handle is not None
 
 
 # ---------------------------------------------------------------------------
@@ -397,40 +346,11 @@ class RolloutServer:
 class RolloutManager:
     """The class to run rollout and convert rollout data to training data."""
 
-    def __init__(
-        self,
-        args,
-        pg,
-        *,
-        all_engine_placements: list | None = None,
-        active_engine_indices: frozenset[int] | None = None,
-    ):
-        """Initialize a RolloutManager.
-
-        Standalone path passes only ``args`` and ``pg``; behavior is unchanged.
-
-        RLix-mode path additionally passes:
-          - ``all_engine_placements``: a list of ``WorkerPlacement`` (or
-            duck-typed equivalent) of length ``rollout_num_gpus //
-            rollout_num_gpus_per_engine``. Provided for the M11.2 init flow
-            where a Pipeline first allocates all engine slots and then expands
-            a subset; iter 14 introduces the concrete ``WorkerPlacement``
-            class. iter 4 stores it for later iters and uses it only to
-            populate :attr:`_engines` slot identities.
-          - ``active_engine_indices``: ``frozenset[int]`` of engine indices
-            that should be opened for routing at construction time. M11.2
-            init passes ``frozenset()`` and grants engines via expand_engines
-            (iter 5). Standalone passes ``None`` (legacy) and every server
-            engine starts in the ``active`` state.
-        """
+    def __init__(self, args, pg):
         configure_logger()
 
         self.pg = pg
         self.args = args
-        self._all_engine_placements: list = list(all_engine_placements or [])
-        self._active_engine_indices: frozenset[int] = (
-            frozenset(active_engine_indices) if active_engine_indices is not None else frozenset()
-        )
         # RLix-mode progress hook. Standalone miles leaves this as ``None``
         # and the rollout function falls back to :class:`NoOpRLixHooks`.
         # In RLix mode the pipeline driver injects a :class:`MilesRLixHooks`
@@ -472,15 +392,7 @@ class RolloutManager:
         self.rollout_engine_lock = Lock.options(num_cpus=1, num_gpus=0).remote()
         self.rollout_id = -1
 
-        # F2 EngineInfo state machine. Populated after start_rollout_servers
-        # so updatable-server engines map onto engine indices 0..N-1 (matches
-        # F12 contiguous-mapping invariant). Standalone path leaves every
-        # alive engine in the ``active`` state; RLix-mode path may pass
-        # ``active_engine_indices=frozenset()`` to start every engine in
-        # ``offloaded`` (M11.2 init) and grant subsets via expand_engines
-        # (iter 5).
-        self._engines: dict[int, EngineInfo] = {}
-        self._init_engine_info_table()
+        self._engine_pool = None
 
         self._metric_checker = MetricChecker.maybe_create(args)
         self._health_monitors = []
@@ -586,101 +498,8 @@ class RolloutManager:
     def load(self, rollout_id=None):
         self.data_source.load(rollout_id)
 
-    # ------------------------------------------------------------------
-    # F2 EngineInfo accessors + subset offload/onload (RLix-mode entry points)
-    # ------------------------------------------------------------------
-
-    def _init_engine_info_table(self) -> None:
-        """Populate :attr:`_engines` from the updatable server's engines.
-
-        Iter 4 scope: only the standalone-style construction is wired here —
-        every engine handle that ``start_rollout_servers`` returned is alive
-        with weights already loaded, so its state is ``active``. Missing /
-        dead handles map to ``shell``.
-
-        Note: the RLix M11.2 init pattern (``all_engine_placements`` plus
-        ``active_engine_indices=frozenset()`` to build only metadata slots
-        with NO SGLang server creation, then ``expand_engines`` grants
-        subsets) requires bypassing ``start_rollout_servers`` entirely. That
-        construction path lands with iter 5 (compound ops) and iter 26
-        (MilesPipeline init bootstrap). Iter 4 stores the RLix kwargs for
-        those iters to consume but does NOT mark engines ``offloaded`` here:
-        marking them offloaded without an actual ``release_memory_occupation``
-        call would lie about resident memory.
-        """
-        srv = self._get_updatable_server()
-        engines = list(srv.engines) if srv else []
-        # M11.2 Option β: when MILES_INIT_DEFER_ADD_WORKER=1, engines were
-        # constructed without /add_worker; land them in "loading" state so
-        # MilesPipeline.initialize_pipeline can drive finish_init_offload
-        # (rollout.py:1009-1034 — requires state=="loading") to bring them
-        # to "offloaded" with VRAM released. F40 Runtime branch then handles
-        # wake → sync → activate_routing on first _expand_workers.
-        init_state = (
-            "loading"
-            if os.environ.get("MILES_INIT_DEFER_ADD_WORKER") == "1"
-            else "active"
-        )
-        for idx, handle in enumerate(engines):
-            if handle is None:
-                self._engines[idx] = EngineInfo(engine_index=idx, state="shell", handle=None)
-                continue
-            self._engines[idx] = EngineInfo(
-                engine_index=idx,
-                state=init_state,
-                handle=handle,
-            )
-
-    def _resolve_engine_indices(self, engine_indices: Iterable[int] | None) -> list[int]:
-        """Return a sorted list of indices whose engines have a live handle.
-
-        ``None`` means "all alive engines" (legacy behavior). Shell engines
-        are always excluded; subset operations targeting them must go through
-        ``expand_engines`` (iter 5) first.
-        """
-        if engine_indices is None:
-            return sorted(idx for idx, info in self._engines.items() if info.is_alive())
-        requested = sorted(set(int(i) for i in engine_indices))
-        for idx in requested:
-            if idx not in self._engines:
-                raise KeyError(f"unknown engine_index {idx}; known: {sorted(self._engines)}")
-            if not self._engines[idx].is_alive():
-                raise RuntimeError(
-                    f"engine_index {idx} is in state {self._engines[idx].state!r}; "
-                    f"call expand_engines first"
-                )
-        return requested
-
-    def _engine_handles(self, engine_indices: Iterable[int] | None) -> list[Any]:
-        return [self._engines[idx].handle for idx in self._resolve_engine_indices(engine_indices)]
-
-    def offload(
-        self,
-        tags: list[str] | None = None,
-        engine_indices: Iterable[int] | None = None,
-    ):
-        """Release memory occupation on the engines.
-
-        ``engine_indices=None`` matches legacy behavior (all alive engines).
-        Pass a subset to release just those engines (used by F2
-        shrink_engines, iter 5).
-        """
+    def offload(self, tags: list[str] | None = None):
         self.health_monitoring_pause()
-        if engine_indices is not None:
-            indices = self._resolve_engine_indices(engine_indices)
-            handles = [self._engines[idx].handle for idx in indices]
-            results = (
-                ray.get([h.release_memory_occupation.remote(tags=tags) for h in handles])
-                if handles
-                else []
-            )
-            # Subset offload moves engines toward ``offloaded``; the full F2
-            # disable lifecycle (active → disabling → offloaded) lands in iter
-            # 5 via shrink_engines. Iter 4's subset path is the data-plane
-            # primitive only.
-            for idx in indices:
-                self._engines[idx].state = "offloaded"
-            return results
         if tags is not None:
             handles = [
                 engine.release_memory_occupation.remote(tags=tags)
@@ -691,26 +510,7 @@ class RolloutManager:
         for srv in self.servers.values():
             srv.offload()
 
-    def onload(
-        self,
-        tags: list[str] | None = None,
-        engine_indices: Iterable[int] | None = None,
-    ):
-        if engine_indices is not None:
-            indices = self._resolve_engine_indices(engine_indices)
-            handles = [self._engines[idx].handle for idx in indices]
-            results = (
-                ray.get([h.resume_memory_occupation.remote(tags=tags) for h in handles])
-                if handles
-                else []
-            )
-            # Subset onload is the data-plane primitive; the full
-            # ``offloaded → loading → active`` transition is driven by
-            # expand_engines + activate_routing (iter 5).
-            for idx in indices:
-                if self._engines[idx].state == "offloaded":
-                    self._engines[idx].state = "loading"
-            return results
+    def onload(self, tags: list[str] | None = None):
         for srv in self.servers.values():
             srv.onload(tags)
 
@@ -722,50 +522,33 @@ class RolloutManager:
         for monitor in self._health_monitors:
             monitor.resume()
 
-    def onload_weights(self, engine_indices: Iterable[int] | None = None):
-        if engine_indices is not None:
-            indices = self._resolve_engine_indices(engine_indices)
-            handles = [self._engines[idx].handle for idx in indices]
-            return (
-                ray.get(
-                    [h.resume_memory_occupation.remote(tags=[GPU_MEMORY_TYPE_WEIGHTS]) for h in handles]
-                )
-                if handles
-                else []
-            )
+    def onload_weights(self):
         for srv in self.servers.values():
             srv.onload_weights()
 
-    def onload_kv(self, engine_indices: Iterable[int] | None = None):
-        if engine_indices is not None:
-            indices = self._resolve_engine_indices(engine_indices)
-            handles = [self._engines[idx].handle for idx in indices]
-            return (
-                ray.get(
-                    [
-                        h.resume_memory_occupation.remote(
-                            tags=[GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_CUDA_GRAPH]
-                        )
-                        for h in handles
-                    ]
-                )
-                if handles
-                else []
-            )
+    def onload_kv(self):
         for srv in self.servers.values():
             srv.onload_kv()
 
     # ------------------------------------------------------------------
-    # F2 compound ops + admin (RLix-mode lifecycle)
+    # RLix mode
     # ------------------------------------------------------------------
 
-    def get_engine_count(self) -> int:
-        """Return the declared engine count (length of :attr:`_engines` table).
+    def get_engine_pool(self):
+        """Return the actor that resizes the engines, creating it on first use.
 
-        Includes shell entries. Iter 26 (MilesPipeline init) uses this for
-        the consistency assert "scheduler engine_count == declared engine_count".
+        Fetch it before the first ``generate``: this actor is busy for the
+        whole rollout, which is why resizes do not go through it.
         """
-        return len(self._engines)
+        if self._engine_pool is None:
+            srv = self._get_updatable_server()
+            deferred = os.environ.get("MILES_INIT_DEFER_ADD_WORKER") == "1"
+            self._engine_pool = (
+                ray.remote(EnginePool)
+                .options(num_cpus=0, num_gpus=0)
+                .remote(list(srv.engines) if srv else [], initial_state="loading" if deferred else "active")
+            )
+        return self._engine_pool
 
     def set_rlix_hooks(self, hooks) -> None:
         """Inject an RLix progress hook for downstream rollout calls.
@@ -786,127 +569,6 @@ class RolloutManager:
         self._rlix_hooks = hooks
         logger.info("[RolloutManager] set_rlix_hooks installed (kind=%s)", type(hooks).__name__)
 
-    def get_engine_handles(self, engine_indices: Iterable[int]) -> dict[int, Any]:
-        """Read-only snapshot of per-engine handles for the given indices.
-
-        Used by ``MilesModelUpdateService.sync_selected_workers`` (iter 19/20)
-        at sync entry to fetch handles once and drive per-engine cpu_serialize
-        and NCCL broadcast RPCs without re-querying the manager.
-
-        Raises ``RuntimeError`` if any requested index is in ``shell`` state
-        (no handle to give).
-        """
-        snapshot: dict[int, Any] = {}
-        for idx in sorted(set(int(i) for i in engine_indices)):
-            if idx not in self._engines:
-                raise KeyError(f"unknown engine_index {idx}")
-            info = self._engines[idx]
-            if info.is_shell() or info.handle is None:
-                raise RuntimeError(
-                    f"engine_index {idx} is in state {info.state!r} with no live handle; "
-                    f"call expand_engines first"
-                )
-            snapshot[idx] = info.handle
-        return snapshot
-
-    def get_engine_states(self, engine_indices: Iterable[int]) -> dict[int, str]:
-        """Read-only entry-state snapshot — sibling to :meth:`get_engine_handles`.
-
-        ``MilesCoordinator._expand_workers`` (iter 23) reads this to dispatch
-        between INIT branch (entry state == ``shell``) and Runtime GENERATION
-        branch (entry state == ``offloaded``). Heterogeneous entry states
-        across the requested set must be detected upstream.
-        """
-        snapshot: dict[int, str] = {}
-        for idx in sorted(set(int(i) for i in engine_indices)):
-            if idx not in self._engines:
-                raise KeyError(f"unknown engine_index {idx}")
-            snapshot[idx] = self._engines[idx].state
-        return snapshot
-
-    def set_weight_version(
-        self,
-        version: int,
-        engine_indices: Iterable[int] | None = None,
-    ) -> int:
-        """Fan-out per-engine ``update_weight_version`` call.
-
-        Called only by ``MilesModelUpdateService.sync_selected_workers`` at the
-        end of the atomic sync unit (plan §F4 / scope F21: one publish per
-        sync). Pipeline / coordinator MUST NOT call this directly.
-
-        ``engine_indices=None`` falls back to all currently-alive engines
-        (shell engines are always skipped — they have no SGLang server to
-        receive the update). "Alive" includes ``loading`` because the
-        runtime-expand path publishes the version BEFORE
-        ``activate_routing`` flips state to ``active``; if we filtered on
-        ``state == "active"`` here, runtime-expanded engines would come up
-        active with stale weight_version. Both branches now share the
-        ``_resolve_engine_indices`` predicate so explicit-list and None
-        produce the same fan-out for the same logical set (per scope F21
-        engine-table contract).
-
-        Returns the version actually published (echoed back for caller logging).
-        """
-        indices = self._resolve_engine_indices(engine_indices)
-        handles = [self._engines[idx].handle for idx in indices]
-        if handles:
-            # SGLangEngine.update_weight_version(self, weight_version: str)
-            # — sglang_engine.py:671. Use the exact kwarg name; passing
-            # `version=` would raise TypeError inside the Ray actor.
-            ray.get(
-                [h.update_weight_version.remote(weight_version=str(version)) for h in handles]
-            )
-        return int(version)
-
-    def _abort_engines(self, engine_indices: Iterable[int]) -> None:
-        """Idempotency-cached abort fan-out.
-
-        ``_preempted_engines`` is the abort-idempotency cache for this
-        method (per A19 / scope F03): abort-once-per-admission-cycle. The
-        cache MUST NOT be promoted to routing / dispatch / attribution /
-        resize-safety state — that responsibility lives entirely in
-        ``router.enabled_workers``. The only sanctioned mutation surface
-        is this method plus the ``_release_abort_idempotency_for`` /
-        ``_reset_abort_idempotency_for`` helpers below — together they
-        own the cache lifecycle.
-        """
-        if not hasattr(self, "_preempted_engines"):
-            self._preempted_engines: set[int] = set()
-        indices = self._resolve_engine_indices(engine_indices)
-        new_targets = [idx for idx in indices if idx not in self._preempted_engines]
-        if not new_targets:
-            return
-        handles = [self._engines[idx].handle for idx in new_targets]
-        ray.get([h.abort_all_requests.remote() for h in handles])
-        self._preempted_engines.update(new_targets)
-
-    def _release_abort_idempotency_for(self, engine_indices: Iterable[int]) -> None:
-        """Drop ``_preempted_engines`` cache entries on successful offload.
-
-        Companion to ``_abort_engines`` — clears the abort-idempotency
-        cache for indices that have transitioned to ``offloaded`` so the
-        next admission cycle starts fresh. Lives next to ``_abort_engines``
-        so the cache lifecycle (init / update / discard) is owned in one
-        place per A19 / scope F03.
-        """
-        if not hasattr(self, "_preempted_engines"):
-            return
-        for idx in engine_indices:
-            self._preempted_engines.discard(int(idx))
-
-    def _reset_abort_idempotency_for(self, engine_indices: Iterable[int]) -> None:
-        """Drop cache entries when a shrink cycle fails so retry re-aborts.
-
-        On ``shrink_engines`` failure between abort and offload-flip, the
-        cached indices are still ``disabling`` and any new in-flights
-        that arrived during the failure must be aborted on retry. This
-        helper makes that drop explicit.
-        """
-        # Same body as _release_abort_idempotency_for; named distinctly
-        # so callers document intent.
-        self._release_abort_idempotency_for(engine_indices)
-
     def get_router_enabled_workers(self) -> list[str]:
         """M11.2 Option β 3e: snapshot the router's ``enabled_workers`` set.
 
@@ -924,300 +586,6 @@ class RolloutManager:
             return sorted(router.enabled_workers)
         except AttributeError:
             return []
-
-    def shrink_engines(
-        self,
-        engine_indices: Iterable[int],
-        *,
-        post_sleep_vram_threshold_gb: float | None = None,
-    ) -> list[int]:
-        """F2 abort-drain-sleep ordering for a subset of active engines.
-
-        Sequence (per scope F23):
-          1. Mark each target ``active → disabling``.
-          2. Abort all in-flight requests (``_abort_engines``).
-          3. Drain via ``is_idle`` poll until every target reports zero
-             outstanding requests.
-          4. ``release_memory_occupation()`` to release weights/KV/graph.
-          5. Optional: assert post-sleep VRAM below threshold (Anti-regression
-             invariant #8).
-          6. Mark each target ``disabling → offloaded``.
-
-        Returns the sorted list of engine indices actually shrunk.
-        """
-        indices = self._resolve_engine_indices(engine_indices)
-        if not indices:
-            return []
-        # Step 1: announce intent (admission close happens at the router via
-        # F3, iter 7+ — manager state alone doesn't gate dispatch in iter 5).
-        for idx in indices:
-            if self._engines[idx].state == "active":
-                self._engines[idx].state = "disabling"
-        # M11.2 Option β 3f (Codex KT review Q5-b + Phase 3 review HIGH):
-        # close router admission BEFORE memory release. Under
-        # MILES_INIT_DEFER_ADD_WORKER=1 the router is the single source
-        # of truth for live workers; calling /disable_worker first
-        # guarantees no new request is dispatched to an engine whose VRAM
-        # is about to drop. unregister_from_router raises on non-2xx,
-        # propagating into the outer try/except (L967-971) which resets
-        # the abort idempotency cache and re-raises — so the manager
-        # never frees GPU memory on a router that hasn't closed admission.
-        handles = [self._engines[idx].handle for idx in indices]
-        ray.get([h.unregister_from_router.remote() for h in handles])
-        import logging as _lg
-        _lg.getLogger(__name__).info(
-            "[RolloutManager] shrink_engines: disabled router workers "
-            "prior to release engine_indices=%s",
-            indices,
-        )
-        # Steps 2-5 are wrapped so a mid-sequence failure resets the abort
-        # idempotency cache — otherwise retry's _abort_engines would skip
-        # the already-cached indices and the drain would re-stall.
-        try:
-            # Steps 2 + 3: abort + drain.
-            self._abort_engines(indices)
-            deadline = time.time() + 30.0  # bounded test-side drain; production hardening = M11.5.
-            while time.time() < deadline:
-                verdicts = ray.get([h.is_idle.remote() for h in handles])
-                if all(verdicts):
-                    break
-                time.sleep(0.1)
-            else:
-                still_busy = [
-                    idx for idx, idle in zip(indices, ray.get([h.is_idle.remote() for h in handles]))
-                    if not idle
-                ]
-                raise RuntimeError(
-                    f"shrink_engines drain timeout after 30s; still busy: {still_busy}"
-                )
-            # Step 3.5 (rlix-mode safety): pause the SGLang scheduler with
-            # mode="retract" before release_memory_occupation, so any
-            # in-flight Triton kernel (e.g. write_req_to_token_pool_triton
-            # launched for the last decode iteration) finishes against
-            # GPU-resident persistent buffers before release moves them
-            # to CPU. Without this, SGLang crashes with ``Pointer
-            # argument cannot be accessed from Triton (cpu tensor?)``
-            # because release_memory_occupation moves persistent
-            # token-pool buffers to CPU mid-iteration. The pause API
-            # blocks until the scheduler reaches a safe checkpoint.
-            if is_rlix_mode():
-                # F7 (m11-review.review-report.md §2): documented SGLang
-                # /pause_generation API contract:
-                #   - mode="retract" — waits until the SGLang scheduler reaches
-                #     a safe checkpoint (no in-flight Triton kernels referencing
-                #     persistent token-pool buffers); then halts new batch
-                #     dispatch. The scheduler thread keeps running but does not
-                #     spawn new work.
-                #   - Idempotent (documented intent per the prior comment
-                #     "if SGLang rejects the request e.g. already paused";
-                #     NOT empirically verified across all sglang versions).
-                #   - 4xx ONLY on misuse (unknown mode, missing engine). 5xx
-                #     means SGLang internal error — caller should escalate
-                #     (current path swallows; future M11.5 hardening should
-                #     differentiate 4xx vs 5xx).
-                # Caught Exception is intentionally broad here because the
-                # release sequence MUST continue: without release, the
-                # scheduler ledger leaks. We log at WARNING; the post-sleep
-                # VRAM assert (step 5) will catch any actual memory leak.
-                try:
-                    ray.get([h.pause_generation.remote(mode="retract") for h in handles])
-                except Exception as exc:  # noqa: BLE001
-                    import logging as _lg
-                    _lg.getLogger(__name__).warning(
-                        "shrink_engines: pause_generation pre-release failed "
-                        "(engine_indices=%s, swallowing to keep release path "
-                        "unblocked; post-sleep VRAM assert will catch leak): %r",
-                        indices, exc,
-                    )
-            # Step 4: release memory.
-            ray.get([h.release_memory_occupation.remote(tags=None) for h in handles])
-            # Step 5: attribution diagnostics. The hard residual gate is
-            # whole-GPU memory.used in RLix; this logs each SGLang engine's
-            # process-resident memory and /server_info accounting so a high
-            # whole-GPU residual can be attributed to SGLang vs non-SGLang
-            # co-tenants (Megatron/Miles/vLLM/orphan processes).
-            if post_sleep_vram_threshold_gb is not None:
-                observed_resident_gbs = ray.get(
-                    [
-                        h.log_post_sleep_residual_diagnostics.remote(
-                            threshold_gb=post_sleep_vram_threshold_gb
-                        )
-                        for h in handles
-                    ]
-                )
-                measured = [v for v in observed_resident_gbs if v is not None]
-                logger.info(
-                    "shrink_engines: post-sleep SGLang residual diagnostics "
-                    "process_resident_max=%s GiB per_engine=%s "
-                    "whole_gpu_threshold=%.3f GiB engine_indices=%s "
-                    "(whole-GPU hard gate runs in RLix)",
-                    ("%.3f" % max(measured)) if measured else "n/a",
-                    [None if v is None else round(float(v), 3) for v in observed_resident_gbs],
-                    float(post_sleep_vram_threshold_gb),
-                    indices,
-                )
-        except Exception:
-            # Reset the abort cache on failure so retry re-aborts new
-            # in-flights that arrived during the failed cycle.
-            self._reset_abort_idempotency_for(indices)
-            raise
-        # Step 6: state transition + abort-cache cleanup. Cache cleanup
-        # owned by _abort_engines's companion helper so the Layer-1
-        # invariant ("cache lifecycle owned by _abort_engines and its
-        # private helpers") reads literally.
-        for idx in indices:
-            self._engines[idx].state = "offloaded"
-        self._release_abort_idempotency_for(indices)
-        return indices
-
-    def expand_engines(
-        self,
-        engine_indices: Iterable[int],
-    ) -> list[int]:
-        """Wake offloaded engines, leaving them in the ``loading`` state.
-
-        Iter 5 only handles the runtime path (``offloaded → loading``) via
-        ``resume_memory_occupation``. The ``shell → loading`` (full INIT)
-        branch needs a placement provider + actor-creation flow and lands
-        with iters 14/15/26.
-
-        After ``expand_engines`` returns, the engines are warm with weights
-        loaded but routing is NOT open. The full transition to ``active``
-        requires:
-          - ``MilesModelUpdateService.sync_selected_workers`` (iter 19/20) to
-            push a current weight version onto the engines, and
-          - ``activate_routing`` to add the engines to the router's enabled
-            set.
-        """
-        indices = sorted(set(int(i) for i in engine_indices))
-        for idx in indices:
-            if idx not in self._engines:
-                raise KeyError(f"unknown engine_index {idx}")
-            info = self._engines[idx]
-            if info.state == "shell":
-                raise RuntimeError(
-                    f"engine_index {idx} is shell; iter 5 does not implement the "
-                    f"shell → loading INIT branch (lands with iter 14/15/26 once "
-                    f"placement provider + actor-creation flow is in place)"
-                )
-            if info.state != "offloaded":
-                raise RuntimeError(
-                    f"engine_index {idx} state={info.state!r}, expected 'offloaded'"
-                )
-        handles = [self._engines[idx].handle for idx in indices]
-        if handles:
-            ray.get([h.resume_memory_occupation.remote(tags=None) for h in handles])
-        for idx in indices:
-            self._engines[idx].state = "loading"
-        return indices
-
-    def finish_init_offload(self, engine_indices: Iterable[int]) -> list[int]:
-        """``loading → offloaded`` transition for the INIT path.
-
-        Used by iter 26 ``MilesPipeline.initialize_pipeline`` Step 7: full INIT
-        creates engines with weights loaded (state ``loading``); then drops
-        weights/KV/graph WITHOUT a service.sync, version publish, or router
-        activation. After this call the engine is parked, ready to be granted
-        a runtime ``expand_engines + sync_selected_workers + activate_routing``
-        cycle when the scheduler signals.
-        """
-        indices = sorted(set(int(i) for i in engine_indices))
-        for idx in indices:
-            info = self._engines.get(idx)
-            if info is None:
-                raise KeyError(f"unknown engine_index {idx}")
-            if info.state != "loading":
-                raise RuntimeError(
-                    f"finish_init_offload requires state=='loading'; engine_index "
-                    f"{idx} is {info.state!r}"
-                )
-        handles = [self._engines[idx].handle for idx in indices]
-        if handles:
-            ray.get([h.release_memory_occupation.remote(tags=None) for h in handles])
-        for idx in indices:
-            self._engines[idx].state = "offloaded"
-        return indices
-
-    def activate_routing(self, engine_indices: Iterable[int]) -> list[int]:
-        """``loading → active`` transition + router /add_worker (M11.2 Option β).
-
-        Iter 5 only updated manager-side state and assumed engines had
-        already registered with the router at ``_init_normal``. Under
-        ``MILES_INIT_DEFER_ADD_WORKER=1`` (real M11.2 overlap mode) that
-        register was skipped so the engine could initialize with empty
-        router state; ``activate_routing`` now drives the just-in-time
-        register via ``SGLangEngine.register_with_router``. Standalone
-        miles also calls register_with_router — idempotent at the router
-        (`_add_worker_internal` discards from ``dead_workers`` on re-add)
-        and keeps router state aligned with manager state on every
-        ``F40 Runtime`` expand cycle.
-        """
-        indices = sorted(set(int(i) for i in engine_indices))
-        for idx in indices:
-            info = self._engines.get(idx)
-            if info is None:
-                raise KeyError(f"unknown engine_index {idx}")
-            if info.state != "loading":
-                raise RuntimeError(
-                    f"activate_routing requires state=='loading'; engine_index "
-                    f"{idx} is {info.state!r}"
-                )
-        # Codex Phase 3 review MEDIUM: register_with_router raises on
-        # non-2xx so we never mark engines "active" against a router
-        # that doesn't know about them. The exception propagates up to
-        # the coordinator's F40 Runtime branch which can retry or fail
-        # the expand cycle.
-        handles = [self._engines[idx].handle for idx in indices]
-        ray.get([h.register_with_router.remote() for h in handles])
-        import logging as _lg
-        _lg.getLogger(__name__).info(
-            "[RolloutManager] activate_routing: registered router workers "
-            "engine_indices=%s",
-            indices,
-        )
-        for idx in indices:
-            self._engines[idx].state = "active"
-        return indices
-
-    def shutdown_hard(self) -> None:
-        """M4 minimal hard cleanup — terminate every alive engine actor.
-
-        Used by ``MilesPipeline`` (iter 27) on init-failure / dispose paths to
-        guarantee scheduler / Ray ledger consistency. CUDA context lives in
-        the SGLang server child processes, so killing the Ray actor handle is
-        only the first step; the SGLang server tree is killed via the actor's
-        existing ``shutdown`` method (which calls ``kill_process_tree`` on
-        ``self.process.pid``). We invoke that BEFORE ``ray.kill`` so the OS
-        children get SIGTERM rather than being orphaned.
-
-        Forbidden in M11.1 (Layer 3 deferred): graceful drain RPC, abort RPC,
-        30s + force-kill timeout, cleanup daemon, VRAM-threshold gate. This
-        is the intentionally minimal version.
-        """
-        # Stop background monitors first so they don't race with engine death.
-        for monitor in self._health_monitors:
-            try:
-                monitor.stop()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"shutdown_hard: monitor.stop failed: {exc!r}")
-        # Best-effort SGLang server-tree shutdown, then ray.kill.
-        for idx, info in self._engines.items():
-            handle = info.handle
-            if handle is None:
-                continue  # shell — nothing to kill.
-            try:
-                # `shutdown` performs router /remove_worker + kill_process_tree.
-                ray.get(handle.shutdown.remote(), timeout=10.0)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    f"shutdown_hard: engine {idx} shutdown.remote() failed: {exc!r}"
-                )
-            try:
-                ray.kill(handle, no_restart=True)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"shutdown_hard: engine {idx} ray.kill failed: {exc!r}")
-            info.handle = None
-            info.state = "shell"
 
     def recover_updatable_engines(self):
         """Restart any dead rollout engines and update num_new_engines for update_weights detection.

@@ -347,10 +347,12 @@ class MilesRouter:
     async def disable_worker(self, request: Request):
         """Close admission for a worker without removing it from the registry.
 
-        Used by F2 RolloutManager.shrink_engines: the engine handle and
+        Used by F2 EnginePool.shrink_engines: the engine handle and
         worker_request_counts entry persist (so balance accounting stays
         consistent with later _finish_url calls); only enabled_workers
-        loses the URL.
+        loses the URL. ``inflight`` in the response counts requests already
+        sent to the worker, including ones that have not reached it yet; it
+        only goes down from here, so callers can repeat the call to poll it.
         """
         worker_url = self._extract_worker_params(
             request.query_params, await self._safe_json_body(request)
@@ -359,7 +361,11 @@ class MilesRouter:
             return JSONResponse(status_code=400, content={"error": "worker_url is required"})
         self._disable_worker_internal(worker_url)
         await self._notify_workers_changed()
-        return {"status": "success", "enabled_workers": sorted(self.enabled_workers)}
+        return {
+            "status": "success",
+            "enabled_workers": sorted(self.enabled_workers),
+            "inflight": self.worker_request_counts.get(worker_url, 0),
+        }
 
     async def enable_worker(self, request: Request):
         """Re-open admission for a previously-disabled worker.

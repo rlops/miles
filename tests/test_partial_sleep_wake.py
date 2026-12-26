@@ -6,9 +6,7 @@ may need iteration once the tests actually run against real engines.
 
 F1 — SGLang sleep/wake helpers (is_idle, abort_all_requests, post-sleep
      VRAM assert).
-F2 — RolloutManager EngineInfo state machine + subset offload/onload +
-     compound ops (shrink_engines / expand_engines / activate_routing /
-     finish_init_offload).
+F2 — EngineInfo state machine (EnginePool itself: tests/test_engine_pool.py).
 F3 — Router admission lifecycle + multi_turn redispatch + scheduler-
      preempt classification.
 
@@ -37,14 +35,14 @@ class TestEngineInfoStateMachine(unittest.TestCase):
     """F2 — EngineInfo 5-state shell/active/disabling/offloaded/loading."""
 
     def test_shell_state_has_no_handle(self):
-        from miles.ray.rollout import EngineInfo
+        from miles.ray.engine_pool import EngineInfo
 
         info = EngineInfo(engine_index=0, state="shell", handle=None)
         self.assertTrue(info.is_shell())
         self.assertFalse(info.is_alive())
 
     def test_active_state_requires_handle(self):
-        from miles.ray.rollout import EngineInfo
+        from miles.ray.engine_pool import EngineInfo
 
         # is_alive() short-circuits on state=="shell" first.
         info = EngineInfo(engine_index=0, state="active", handle=mock.Mock())
@@ -165,6 +163,54 @@ class TestSchedulerPreemptClassification(unittest.TestCase):
         out = {"meta_info": {"miles_admission_disabled": False}}
         self.assertFalse(_is_scheduler_preempt(out, rlix_mode=True))
 
+    def test_interrupted_turn_is_retried_until_it_completes(self):
+        """More interruptions than engines must not fail the rollout."""
+        from miles.rollout.generate_hub import multi_turn
+
+        interruptions = 5
+        replies = [{"text": "", "meta_info": {"miles_admission_disabled": True}}] * interruptions + [
+            {"text": "done", "meta_info": {"miles_admission_disabled": False, "finish_reason": {"type": "stop"}}}
+        ]
+        sample = types.SimpleNamespace(tokens=[], response="")
+        args = types.SimpleNamespace(
+            partial_rollout=False,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=1,
+            generate_execute_tool_function_path="execute",
+            generate_tool_specs_path="specs",
+            generate_tool_call_parser="parser",
+            generate_max_turns=1,
+            generate_multi_samples=False,
+            rollout_num_gpus=1,
+            rollout_num_gpus_per_engine=1,
+        )
+        post = mock.AsyncMock(side_effect=replies)
+        update = mock.AsyncMock()
+        parser = mock.Mock(parse_non_stream=mock.Mock(return_value=("", [])))
+        with mock.patch.multiple(
+            multi_turn,
+            is_rlix_mode=lambda: True,
+            load_function=lambda path: path,
+            create_tool_call_parser=lambda specs, name: parser,
+            compute_prompt_ids_from_sample=lambda state, sample, tools: [1],
+            compute_request_payload=lambda args, tokens, params: ({}, None),
+            _snapshot_turn_state=mock.Mock(),
+            _restore_turn_state=mock.Mock(),
+            post=post,
+            update_sample_from_response=update,
+        ):
+            asyncio.run(
+                multi_turn.generate(
+                    types.SimpleNamespace(
+                        args=args, sample=sample, state=types.SimpleNamespace(tokenizer=None), sampling_params={}
+                    )
+                )
+            )
+            self.assertEqual(multi_turn._restore_turn_state.call_count, interruptions)
+        self.assertEqual(post.await_count, interruptions + 1)
+        # Only the completed attempt reaches the sample.
+        update.assert_awaited_once()
+        self.assertEqual(update.await_args.kwargs["output"]["text"], "done")
 
 if __name__ == "__main__":
     unittest.main()
