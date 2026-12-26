@@ -617,7 +617,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if not hasattr(self, "_cpu_bucket_cache") or self._cpu_bucket_cache is None:
             from .update_weight.cpu_bucket_cache import CPUBucketCache
 
-            max_bytes = int(getattr(self.args, "miles_model_update_bucket_size_mb", 512)) * 1024 * 1024
+            max_bytes = int(self.args.miles_model_update_bucket_size_mb) * 1024 * 1024
             self._cpu_bucket_cache = CPUBucketCache(max_bucket_size_bytes=max_bytes)
             # F20: bucket build / sync session each acquire this lock for
             # the whole critical section (single-method-single-critical-
@@ -787,7 +787,7 @@ class MegatronTrainRayActor(TrainRayActor):
           - ``timeout_s``: float (currently advisory; bounded
             asyncio.wait_for is enforced by service.sync_selected_workers).
           - ``target_handles``: dict[engine_index, ray_actor_handle]
-            populated by service from manager.get_engine_handles.
+            populated by service from engine_pool.get_engine_handles.
           - ``cpu_serialize_local_ranks``: set[int] — engine indices that
             receive via the cpu_serialize tmpfs path.
           - ``broadcast_local_ranks``: set[int] — engine indices that
@@ -850,6 +850,23 @@ class MegatronTrainRayActor(TrainRayActor):
 
         cache = self._ensure_cpu_bucket_cache()
         with self._cache_lock:
+            # Single-ready-slot supersession guard: a newer step may have
+            # been built (discarding the requested one) while this sync RPC
+            # was in flight — e.g. an expand-sync dispatched with a
+            # snapshot version racing the next after_training publish
+            # (observed: expand sync v=0 vs ready_step=1 → KeyError →
+            # scheduler-loop death). Syncing the LATEST step is correct
+            # for every caller (engines must end on current weights); the
+            # actual version is returned so the service publishes truth.
+            # ready < requested stays a hard error (real ordering bug).
+            ready = cache.cache_ready_step
+            if ready is not None and int(ready) > int(version):
+                logger.warning(
+                    "run_sync_session sync_id=%s: requested step=%s superseded by "
+                    "ready_step=%s while in flight — syncing %s instead",
+                    sync_id, version, ready, ready,
+                )
+                version = int(ready)
             buckets = cache.get_step(version)
             if not buckets:
                 logger.info(
@@ -1343,3 +1360,17 @@ def _run_sender_broadcast(
                     sync_id,
                     exc,
                 )
+        # Hand the staging memory back to the GPU. The staged tensors are
+        # dropped by now, but PyTorch keeps their memory reserved, and this
+        # GPU is the training GPU: RLix checks how much of it is still in
+        # use before the next step.
+        staged = gpu_tensor = None  # noqa: F841
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "_run_sender_broadcast sync_id=%s: empty_cache after teardown failed: %r",
+                sync_id,
+                exc,
+            )

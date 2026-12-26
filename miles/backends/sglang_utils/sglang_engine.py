@@ -377,7 +377,7 @@ class SGLangEngine(RayActor):
     def register_with_router(self) -> None:
         """M11.2 Option β: post /add_worker to the local router on demand.
 
-        Called by ``RolloutManager.activate_routing`` for engines that
+        Called by ``EnginePool.activate_routing`` for engines that
         skipped router registration during ``_init_normal`` (because
         ``MILES_INIT_DEFER_ADD_WORKER=1`` was set). **Raises** on
         non-2xx so the caller can abort the wake cycle rather than mark
@@ -399,29 +399,29 @@ class SGLangEngine(RayActor):
             url, r.status_code,
         )
 
-    def unregister_from_router(self) -> None:
+    def unregister_from_router(self) -> int:
         """M11.2 Option β / 3f: post /disable_worker before memory release.
 
-        Called by ``RolloutManager.shrink_engines`` ahead of
+        Called by ``EnginePool.shrink_engines`` ahead of
         ``release_memory_occupation`` so the router admission is closed
         before VRAM is dropped. **Raises** on non-2xx so the caller
         aborts the release sequence rather than free GPU memory while
         the router can still dispatch to this URL (Codex Phase 3 review
         HIGH).
 
-        No-op for non-rank-0 / no-router engines (returns silently).
+        Returns how many requests the router still has in flight to this
+        engine. Safe to call again to poll that number.
+
+        No-op for non-rank-0 / no-router engines (returns 0).
         """
         if self.node_rank != 0 or not self.router_ip or not self.router_port:
-            return
+            return 0
         url = f"http://{self.server_host}:{self.server_port}"
         r = requests.post(
             f"http://{self.router_ip}:{self.router_port}/disable_worker?url={url}"
         )
         r.raise_for_status()
-        logger.info(
-            "[sglang_engine] unregister_from_router OK url=%s status=%d",
-            url, r.status_code,
-        )
+        return int(r.json()["inflight"])
 
     def _make_request(self, endpoint: str, payload: dict | None = None):
         """Make a POST request to the specified endpoint with the given payload.
@@ -569,33 +569,48 @@ class SGLangEngine(RayActor):
             return
 
         logger.info(f"Shutdown engine {self.server_host}:{self.server_port}...")
+        # Router removal is best-effort: the router may already be dead in
+        # failure-cleanup scenarios (which is exactly when
+        # RolloutManager.shutdown_hard drives this method). A raise here must
+        # not skip kill_process_tree below — the CUDA context lives in the
+        # SGLang server child processes, and ray.kill on the actor does NOT
+        # terminate them, so skipping the kill orphans their VRAM until a
+        # manual pkill.
         if self.node_rank == 0:
-            worker_url = f"http://{self.server_host}:{self.server_port}"
-            response = None
-            if parse(sglang_router.__version__) <= parse("0.2.1") or self.args.use_miles_router:
-                response = requests.post(
-                    f"http://{self.router_ip}:{self.router_port}/remove_worker?url=http://{self.server_host}:{self.server_port}"
-                )
-            elif parse(sglang_router.__version__) < parse("0.3.0"):
-                worker_url = quote(worker_url, safe="")
-                response = requests.delete(f"http://{self.router_ip}:{self.router_port}/workers/{worker_url}")
-            else:
-                try:
-                    all_workers = requests.get(f"http://{self.router_ip}:{self.router_port}/workers").json()["workers"]
-                    for worker in all_workers:
-                        if worker["url"] == worker_url:
-                            worker_id = worker["id"]
-                            response = requests.delete(
-                                f"http://{self.router_ip}:{self.router_port}/workers/{worker_id}"
-                            )
-                            break
-                    else:
-                        logger.warning(f"Worker {worker_url} not found in router during shutdown.")
-                except Exception as e:
-                    logger.warning(f"Failed to fetch workers list or remove worker: {e}")
+            try:
+                worker_url = f"http://{self.server_host}:{self.server_port}"
+                response = None
+                if parse(sglang_router.__version__) <= parse("0.2.1") or self.args.use_miles_router:
+                    response = requests.post(
+                        f"http://{self.router_ip}:{self.router_port}/remove_worker?url=http://{self.server_host}:{self.server_port}"
+                    )
+                elif parse(sglang_router.__version__) < parse("0.3.0"):
+                    worker_url = quote(worker_url, safe="")
+                    response = requests.delete(f"http://{self.router_ip}:{self.router_port}/workers/{worker_url}")
+                else:
+                    try:
+                        all_workers = requests.get(f"http://{self.router_ip}:{self.router_port}/workers").json()[
+                            "workers"
+                        ]
+                        for worker in all_workers:
+                            if worker["url"] == worker_url:
+                                worker_id = worker["id"]
+                                response = requests.delete(
+                                    f"http://{self.router_ip}:{self.router_port}/workers/{worker_id}"
+                                )
+                                break
+                        else:
+                            logger.warning(f"Worker {worker_url} not found in router during shutdown.")
+                    except Exception as e:
+                        logger.warning(f"Failed to fetch workers list or remove worker: {e}")
 
-            if response is not None:
-                response.raise_for_status()
+                if response is not None:
+                    response.raise_for_status()
+            except Exception as e:
+                logger.warning(
+                    f"shutdown: router worker removal failed (router may already be down); "
+                    f"proceeding to kill the server process tree: {e}"
+                )
         kill_process_tree(self.process.pid)
 
     def get_weight_version(self):
@@ -625,7 +640,7 @@ class SGLangEngine(RayActor):
         )
 
     # ------------------------------------------------------------------
-    # F1 RLix-mode sleep/wake helpers (used by F2 RolloutManager.shrink_engines)
+    # F1 RLix-mode sleep/wake helpers (used by F2 EnginePool.shrink_engines)
     # ------------------------------------------------------------------
 
     def is_idle(self, timeout_s: float = 5.0) -> bool:
@@ -649,13 +664,19 @@ class SGLangEngine(RayActor):
 
         Returns ``True`` when ``aggregate.total_reqs == 0``; falls back to
         scanning ``loads[*].num_total_reqs`` if ``aggregate`` is missing.
-        Connection errors and HTTP failures bubble up to the caller.
+        A timeout counts as not idle: the SGLang scheduler answers this request
+        between batches, and the first ones after startup can take over 5 s.
+        Other connection errors and HTTP failures bubble up to the caller.
         """
         if self.node_rank != 0:
             # Non-rank-0 nodes don't talk HTTP; defer to rank 0's verdict.
             return True
         url = f"http://{self.server_host}:{self.server_port}/v1/loads"
-        response = requests.get(url, timeout=timeout_s)
+        try:
+            response = requests.get(url, timeout=timeout_s)
+        except requests.ReadTimeout:
+            logger.warning("is_idle: %s did not answer within %.1fs, treating the engine as busy", url, timeout_s)
+            return False
         response.raise_for_status()
         body = response.json()
         if not isinstance(body, dict):
@@ -681,7 +702,7 @@ class SGLangEngine(RayActor):
         """POST ``/abort_request {"abort_all": true}`` to drain the engine.
 
         Used by F2 abort-drain-sleep ordering: admission close →
-        ``_abort_engines`` → drain via ``is_idle`` →
+        abort → drain via ``is_idle`` →
         ``release_memory_occupation`` → post-sleep VRAM assert. Returns the
         SGLang JSON response so the caller can log the count of aborted reqs.
         """
@@ -1107,7 +1128,7 @@ class SGLangEngine(RayActor):
         inflight requests pick up the new weights on next prefill (the
         actual ``update_weight_version`` publish happens later via
         :meth:`update_weight_version` driven by
-        ``RolloutManager.set_weight_version``).
+        ``EnginePool.set_weight_version``).
         """
         if self.node_rank != 0:
             return {}

@@ -4,20 +4,16 @@ Simple multi-turn generation with tool calling.
 F3 / F29 / F30 / F31 turn-level redispatch: when the F3 router metadata
 classifies a /generate response as a scheduler preempt
 (``meta_info["miles_admission_disabled"] == True``), restore the pre-turn
-sample state and try the same turn against a different engine. The
-attempt cap is the *total* engine count
-(``args.rollout_num_gpus // args.rollout_num_gpus_per_engine``), not the
-active count, so a shrink-to-1 cycle still gets a fair retry budget. On
-exhaustion raise :class:`EnginePreemptedError` (caught at the
-fully_async ``_FatalError`` queue boundary in iter 16).
+sample state and try the same turn again. There is no attempt limit, same as
+ROLL: a shrink can interrupt a turn any number of times, and the router holds
+the request until an engine is available.
 """
 
 import argparse
-import os
+import logging
 from copy import deepcopy
 
 from miles.rollout.base_types import (
-    EnginePreemptedError,
     GenerateFnInput,
     GenerateFnOutput,
     RLixRouterMetadataError,
@@ -36,13 +32,9 @@ from miles.rollout.generate_utils.tool_call_utils import (
 )
 from miles.utils.http_utils import post
 from miles.utils.misc import load_function
+from miles.utils.rlix_validation import is_rlix_mode
 
-
-def _is_rlix_mode() -> bool:
-    """Mirror miles.utils.rlix_validation.is_rlix_mode without taking the
-    import dependency (multi_turn must remain importable even when the
-    rlix_validation module is absent in legacy installations)."""
-    return os.environ.get("RLIX_CONTROL_PLANE") == "rlix"
+logger = logging.getLogger(__name__)
 
 
 def _is_scheduler_preempt(output: dict, *, rlix_mode: bool) -> bool:
@@ -83,7 +75,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     # (F29 / C17): radix middleware is off, turn-level redispatch
     # requires non-streaming JSON, and partial_rollout has no place in
     # either mode.
-    rlix_mode = _is_rlix_mode()
+    rlix_mode = is_rlix_mode()
     assert not args.partial_rollout, (
         "Partial rollout is not supported in multi_turn.generate (F29 / C17)"
     )
@@ -102,12 +94,6 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     prompt_tokens_ids = compute_prompt_ids_from_sample(input.state, sample, tools=tool_specs)
 
     sample.tokens = prompt_tokens_ids.copy()
-
-    # F29 redispatch attempt cap. Use total engine count (not active count)
-    # so a shrink-to-1 cycle still gets a fair retry budget.
-    per_engine = max(int(getattr(args, "rollout_num_gpus_per_engine", 1) or 1), 1)
-    total_engines = max(int(getattr(args, "rollout_num_gpus", 0) or 0) // per_engine, 1)
-    max_redispatch_attempts = total_engines
 
     for _turn in range(args.generate_max_turns):
         # ----------------------- Call inference endpoint -------------------------
@@ -129,7 +115,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             sample = deepcopy(input.sample)
 
         # F29 turn-level redispatch loop: snapshot pre-turn state, post,
-        # classify, restore-on-preempt up to max_redispatch_attempts.
+        # classify, restore-on-preempt.
         snapshot = _snapshot_turn_state(sample, multi_samples)
         attempt = 0
         while True:
@@ -137,12 +123,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             if not _is_scheduler_preempt(output, rlix_mode=rlix_mode):
                 break
             attempt += 1
-            if attempt >= max_redispatch_attempts:
-                raise EnginePreemptedError(
-                    f"turn-level redispatch budget exhausted "
-                    f"({attempt}/{max_redispatch_attempts}); engines remained "
-                    f"admission-closed for the entire pool"
-                )
+            logger.info("turn %d was interrupted by a resize, retrying (attempt %d)", _turn, attempt)
             _restore_turn_state(sample, multi_samples, snapshot)
 
         await update_sample_from_response(args, sample, payload=payload, output=output, update_loss_mask=True)

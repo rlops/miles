@@ -31,6 +31,8 @@ import os
 import shutil
 from typing import Any
 
+from miles.utils.environ import enable_experimental_rollout_refactor
+
 logger = logging.getLogger(__name__)
 
 
@@ -208,6 +210,7 @@ def assert_rlix_topology(args: Any, sglang_config: Any | None = None) -> None:
     infer = _infer_devices(args)
     engine_count = _infer_engine_count(args)
     per_engine = int(getattr(args, "rollout_num_gpus_per_engine", 1) or 1)
+    transport = getattr(args, "model_update_transport", "cuda_ipc")
 
     # --- C1: train ⊂ infer (partial overlap)
     if not train.issubset(infer):
@@ -306,12 +309,26 @@ def assert_rlix_topology(args: Any, sglang_config: Any | None = None) -> None:
 
     # --- C11: M11.1 RLix mode forces cpu_serialize transport
     if is_rlix_mode():
-        transport = getattr(args, "model_update_transport", "cuda_ipc")
         if transport != "cpu_serialize":
             raise RuntimeError(
                 f"C11: M11.1 RLix mode forces model_update_transport='cpu_serialize' "
                 f"(got {transport!r}). cuda_ipc colocate adapter is M11.6 follow-up."
             )
+
+    # --- C24: RLix mode requires the legacy rollout call path (extends the
+    # plan's C1-C23 set). The experimental refactor's call_rollout_function
+    # does not thread ``rlix_hooks`` through to the rollout function
+    # (RolloutManager._get_rollout_data only forwards hooks on the legacy
+    # call_rollout_fn path), so every begin_progress_batch / bump_completed
+    # silently no-ops and the F9 progress channel dies. Fail fast until the
+    # refactored path threads the hooks.
+    if is_rlix_mode() and enable_experimental_rollout_refactor():
+        raise RuntimeError(
+            "C24: RLix mode is incompatible with MILES_EXPERIMENTAL_ROLLOUT_REFACTOR=1 — "
+            "the refactored rollout call path does not thread rlix_hooks, which silently "
+            "disables F9 progress reporting. Unset MILES_EXPERIMENTAL_ROLLOUT_REFACTOR "
+            "for RLix runs (or thread rlix_hooks through call_rollout_function first)."
+        )
 
     # --- C7-engine: rollout_num_gpus_per_engine <= num_gpus_per_node (cross-node engine forbidden)
     num_gpus_per_node = int(getattr(args, "num_gpus_per_node", 8) or 8)
@@ -330,14 +347,6 @@ def assert_rlix_topology(args: Any, sglang_config: Any | None = None) -> None:
             f"infer_device_mapping starting at 0 (got {infer_device_mapping}); "
             f"non-contiguous / custom ordering is a follow-up adapter (F12 / A18)."
         )
-    for engine_index, start in enumerate(range(0, len(infer_device_mapping), per_engine)):
-        group = infer_device_mapping[start : start + per_engine]
-        expected = list(range(group[0], group[0] + per_engine))
-        if group != expected:
-            raise RuntimeError(
-                f"C6-mapping: infer engine {engine_index} must occupy contiguous "
-                f"GPUs in first build; got {group}, expected {expected}"
-            )
 
     # --- C17: RLix mode disables RadixTreeMiddleware (partial_rollout + radix_tree forbidden)
     middleware_paths = getattr(args, "miles_router_middleware_paths", None) or []
@@ -360,10 +369,7 @@ def assert_rlix_topology(args: Any, sglang_config: Any | None = None) -> None:
         )
 
     # --- S2: bucket size <= post-wake free VRAM (NCCL broadcast / cuda_ipc paths)
-    bucket_size_bytes = (
-        int(getattr(args, "miles_model_update_bucket_size_mb", 512) or 512) * 1024 * 1024
-    )
-    transport = getattr(args, "model_update_transport", "cuda_ipc")
+    bucket_size_bytes = int(args.miles_model_update_bucket_size_mb) * 1024 * 1024
     has_gpu_staging = _topology_has_non_colocate_engines(args) or transport == "cuda_ipc"
     if has_gpu_staging:
         post_wake_free = _estimate_post_wake_free_vram(args)
@@ -405,29 +411,10 @@ def assert_rlix_topology(args: Any, sglang_config: Any | None = None) -> None:
     )
 
 
-def assert_partial_overlap_standalone_safe(args: Any) -> None:
-    """Deprecated no-op kept for callsite stability.
-
-    Originally intended to refuse partial-overlap topologies under the
-    standalone entry. Removed because the standalone ``create_placement_groups``
-    path offsets the rollout pool by ``actor_num_nodes * actor_num_gpus_per_node``,
-    so zero-based ``train ⊂ infer`` is also true for valid disjoint
-    standalone configs (e.g. 4 actor GPUs + ``--rollout-num-gpus 8``).
-    Auto-classifying intent from args alone is unsafe; the env-var guard
-    (``RLIX_CONTROL_PLANE=rlix``) is the only reliable signal at the standalone
-    entry. RLix-mode partial-overlap correctness is enforced by
-    :func:`assert_rlix_topology` (C1) inside the RLix entry driver.
-    """
-    # Intentional no-op — see docstring.
-    del args
-    return None
-
-
 __all__ = [
     "is_rlix_mode",
     "train_devices_subset_of_infer",
     "async_generation_enabled",
     "single_updateable_model_and_server",
     "assert_rlix_topology",
-    "assert_partial_overlap_standalone_safe",
 ]

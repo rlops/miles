@@ -17,7 +17,7 @@ def test_rlix_drivers_forward_residual_gpu_mem_env_var() -> None:
 
 
 def test_shrink_logs_sglang_residual_diagnostics() -> None:
-    source = (REPO_ROOT / "miles" / "ray" / "rollout.py").read_text(
+    source = (REPO_ROOT / "miles" / "ray" / "engine_pool.py").read_text(
         encoding="utf-8"
     )
     # Miles logs SGLang attribution diagnostics; the hard whole-GPU gate runs in RLix.

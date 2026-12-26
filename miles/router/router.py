@@ -66,8 +66,6 @@ class MilesRouter:
         #   - enabled_workers: URLs admitted for routing. Source of truth for
         #     dispatch, NOT metadata. shrink/disable removes; expand/enable
         #     adds. _use_url selects from `enabled_workers - dead_workers`.
-        #   - worker_engine_index_map: URL → engine_index, populated at
-        #     add_worker and consumed by F3 metadata injection (iter 8).
         # URL -> Active Request Count (load state)
         self.worker_request_counts: dict[str, int] = {}
         # URL -> Consecutive Failures
@@ -78,7 +76,6 @@ class MilesRouter:
         # set on add_worker (preserves legacy behavior); RLix-mode flow uses
         # disable/enable to flip admission without removing from the registry.
         self.enabled_workers: set[str] = set()
-        self.worker_engine_index_map: dict[str, int] = {}
         self.max_weight_version = None
 
         max_connections = getattr(args, "miles_router_max_connections", None)
@@ -145,16 +142,7 @@ class MilesRouter:
             try:
                 await asyncio.sleep(interval)
 
-                # Probe only enabled, non-dead workers. Disabled workers are
-                # parked (no traffic should reach them); failing health on
-                # them would fight the F2 disable lifecycle. Health-driven
-                # quarantine still applies once an enabled worker accumulates
-                # enough consecutive failures.
-                #
-                # Legacy / test compat: when admission has never been declared
-                # (``enabled_workers`` is empty), fall back to probing the
-                # full registry the way the pre-iter-6 router did.
-                if self.enabled_workers:
+                if self._admission_declared:
                     urls = [u for u in self.enabled_workers if u not in self.dead_workers]
                 else:
                     urls = [u for u in self.worker_request_counts if u not in self.dead_workers]
@@ -235,8 +223,7 @@ class MilesRouter:
         """Core proxy logic. Returns dict with request_body, response_body, status_code, headers.
 
         F32 router metadata injection: when ``path == "generate"``,
-        rewrite the JSON response body to inject
-        ``meta_info["miles_engine_index", "miles_admission_disabled"]``
+        rewrite the JSON response body to inject RLix admission metadata
         based on the dispatched worker URL. The injection is path-guarded
         (only ``/generate``) to avoid breaking
         ``/model_info`` / ``/v1/loads`` / ``/health`` etc. Header
@@ -310,10 +297,6 @@ class MilesRouter:
             # Some SGLang versions return meta_info=None on errors; promote.
             meta_info = {}
             payload["meta_info"] = meta_info
-        engine_index = self.worker_engine_index_map.get(worker_url)
-        if engine_index is not None:
-            meta_info["miles_engine_index"] = engine_index
-        meta_info["miles_worker_url"] = worker_url
         # Only report scheduler-preempt when admission has actually been
         # declared. In the pre-admission legacy fallback mode the dispatch
         # source of truth is worker_request_counts - dead_workers (not
@@ -348,36 +331,41 @@ class MilesRouter:
         Supports providing the URL via query string or JSON body.
         Examples:
         - POST /add_worker?url=http://127.0.0.1:10090
-        - POST /add_worker?url=http://127.0.0.1:10090&engine_index=0
-        - POST /add_worker  with body {"url": "...", "engine_index": 0}
+        - POST /add_worker  with body {"url": "..."}
         """
-        worker_url, engine_index = self._extract_worker_params(
+        worker_url = self._extract_worker_params(
             request.query_params, await self._safe_json_body(request)
         )
         if not worker_url:
             return JSONResponse(
                 status_code=400, content={"error": "worker_url is required (use query ?url=... or JSON body)"}
             )
-        self._add_worker_internal(worker_url, engine_index)
+        self._add_worker_internal(worker_url)
         await self._notify_workers_changed()
         return {"status": "success", "worker_urls": self.worker_request_counts}
 
     async def disable_worker(self, request: Request):
         """Close admission for a worker without removing it from the registry.
 
-        Used by F2 RolloutManager.shrink_engines: the engine handle and
+        Used by F2 EnginePool.shrink_engines: the engine handle and
         worker_request_counts entry persist (so balance accounting stays
         consistent with later _finish_url calls); only enabled_workers
-        loses the URL.
+        loses the URL. ``inflight`` in the response counts requests already
+        sent to the worker, including ones that have not reached it yet; it
+        only goes down from here, so callers can repeat the call to poll it.
         """
-        worker_url, _ = self._extract_worker_params(
+        worker_url = self._extract_worker_params(
             request.query_params, await self._safe_json_body(request)
         )
         if not worker_url:
             return JSONResponse(status_code=400, content={"error": "worker_url is required"})
         self._disable_worker_internal(worker_url)
         await self._notify_workers_changed()
-        return {"status": "success", "enabled_workers": sorted(self.enabled_workers)}
+        return {
+            "status": "success",
+            "enabled_workers": sorted(self.enabled_workers),
+            "inflight": self.worker_request_counts.get(worker_url, 0),
+        }
 
     async def enable_worker(self, request: Request):
         """Re-open admission for a previously-disabled worker.
@@ -385,7 +373,7 @@ class MilesRouter:
         Reset failure_count to 0 (per F68 — invariant: re-admit must not
         carry over a stale failure count from a prior disable cycle).
         """
-        worker_url, _ = self._extract_worker_params(
+        worker_url = self._extract_worker_params(
             request.query_params, await self._safe_json_body(request)
         )
         if not worker_url:
@@ -398,11 +386,10 @@ class MilesRouter:
         """Permanently drop a worker from every registry.
 
         Distinct from disable_worker: removes from worker_request_counts /
-        worker_failure_counts / enabled_workers / dead_workers /
-        worker_engine_index_map. Use only on actor death; routing-time
+        worker_failure_counts / enabled_workers / dead_workers. Use only on actor death; routing-time
         shrink uses disable_worker to preserve in-flight balance.
         """
-        worker_url, _ = self._extract_worker_params(
+        worker_url = self._extract_worker_params(
             request.query_params, await self._safe_json_body(request)
         )
         if not worker_url:
@@ -435,7 +422,6 @@ class MilesRouter:
             "dead_workers": sorted(self.dead_workers),
             "worker_request_counts": dict(self.worker_request_counts),
             "worker_failure_counts": dict(self.worker_failure_counts),
-            "worker_engine_index_map": dict(self.worker_engine_index_map),
         }
 
     # ------------------------------------------------------------------
@@ -445,20 +431,12 @@ class MilesRouter:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _extract_worker_params(
-        query_params, body_payload: dict | None
-    ) -> tuple[str | None, int | None]:
-        """Pull `worker_url` (and optional `engine_index`) from query or body."""
+    def _extract_worker_params(query_params, body_payload: dict | None) -> str | None:
+        """Pull `worker_url` from query or body."""
         worker_url = query_params.get("url") or query_params.get("worker_url")
-        engine_index_raw = query_params.get("engine_index")
         if not worker_url and body_payload:
             worker_url = body_payload.get("url") or body_payload.get("worker_url")
-        if engine_index_raw is None and body_payload:
-            engine_index_raw = body_payload.get("engine_index")
-        engine_index: int | None = None
-        if engine_index_raw is not None:
-            engine_index = int(engine_index_raw)
-        return worker_url, engine_index
+        return worker_url
 
     @staticmethod
     async def _safe_json_body(request: Request) -> dict | None:
@@ -470,7 +448,7 @@ class MilesRouter:
         except (ValueError, TypeError):
             return None
 
-    def _add_worker_internal(self, url: str, engine_index: int | None) -> None:
+    def _add_worker_internal(self, url: str) -> None:
         """Register a worker, default-admit it, clear stale dead-state.
 
         F68 invariants: ``setdefault`` so re-add doesn't zero an in-flight
@@ -481,11 +459,9 @@ class MilesRouter:
         self.worker_failure_counts.setdefault(url, 0)
         self.dead_workers.discard(url)
         self.enabled_workers.add(url)
-        if engine_index is not None:
-            self.worker_engine_index_map[url] = engine_index
         self._admission_declared = True
         if self.verbose:
-            print(f"[miles-router] Added worker: {url} (engine_index={engine_index})")
+            print(f"[miles-router] Added worker: {url}")
 
     def _remove_worker_internal(self, url: str) -> None:
         """Drop the URL from every per-worker registry."""
@@ -493,7 +469,6 @@ class MilesRouter:
         self.worker_failure_counts.pop(url, None)
         self.dead_workers.discard(url)
         self.enabled_workers.discard(url)
-        self.worker_engine_index_map.pop(url, None)
         self._admission_declared = True
         if self.verbose:
             print(f"[miles-router] Removed worker: {url}")
@@ -538,6 +513,12 @@ class MilesRouter:
             return self.enabled_workers - self.dead_workers
         return set(self.worker_request_counts) - self.dead_workers
 
+    def _pick_least_loaded(self, candidates: set[str]) -> str:
+        """Select the least-loaded candidate and increment its in-flight count."""
+        url = min(candidates, key=lambda u: self.worker_request_counts.get(u, 0))
+        self.worker_request_counts[url] += 1
+        return url
+
     def _use_url(self):
         """Synchronous, raise-on-empty selector.
 
@@ -553,9 +534,7 @@ class MilesRouter:
         candidates = self._candidate_set()
         if not candidates:
             raise RuntimeError("No enabled live workers available in the pool")
-        url = min(candidates, key=lambda u: self.worker_request_counts.get(u, 0))
-        self.worker_request_counts[url] += 1
-        return url
+        return self._pick_least_loaded(candidates)
 
     async def _use_url_async(self):
         """C20 0-active suspend selector (production dispatch path).
@@ -574,9 +553,7 @@ class MilesRouter:
         async with self._workers_changed:
             await self._workers_changed.wait_for(lambda: bool(self._candidate_set()))
             candidates = self._candidate_set()
-            url = min(candidates, key=lambda u: self.worker_request_counts.get(u, 0))
-            self.worker_request_counts[url] += 1
-            return url
+            return self._pick_least_loaded(candidates)
 
     async def _notify_workers_changed(self) -> None:
         """Wake every dispatcher suspended in :meth:`_use_url`.
