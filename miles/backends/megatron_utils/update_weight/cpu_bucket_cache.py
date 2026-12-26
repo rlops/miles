@@ -15,7 +15,7 @@ Design invariants
   Lookup by any other step raises.
 - **Per-bucket payload contains NO ``weight_version``** (scope F21). The
   weight_version is published exactly once per sync via
-  ``manager.set_weight_version`` at the end of the atomic unit, never
+  ``engine_pool.set_weight_version`` at the end of the atomic unit, never
   per-bucket.
 - **HF-format gather** (scope F18): names + shapes + dtypes are HF /
   HuggingFace conventions, not Megatron-internal. The Megatron→HF
