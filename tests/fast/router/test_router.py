@@ -3,11 +3,14 @@ from tests.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=60, suite="stage-a-fast")
 
 import asyncio
+import threading
+import time
 from argparse import Namespace
 
 import pytest
 import requests
 
+from miles.backends.sglang_utils.sglang_engine import SGLangEngine
 from miles.router.router import MilesRouter
 from miles.utils.http_utils import find_available_port
 from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, default_process_fn
@@ -214,3 +217,28 @@ class TestProxyIntegration:
         r = requests.get(f"{router_env.url}/health", timeout=5.0)
         r.raise_for_status()
         assert r.json()["status"] == "ok"
+
+
+class TestDisableWorker:
+    def test_unregister_reports_requests_still_in_flight(self, router_env: RouterEnv, mock_worker: MockSGLangServer):
+        """A shrink frees engine memory once this count is zero, so it must be the real one."""
+        requests.post(f"{router_env.url}/add_worker", params={"url": mock_worker.url}, timeout=5.0).raise_for_status()
+        engine = SGLangEngine.__new__(SGLangEngine)  # skip __init__: no real SGLang server
+        engine.node_rank = 0
+        engine.server_host, engine.server_port = mock_worker.host, mock_worker.port
+        engine.router_ip, engine.router_port = router_env.server.host, router_env.server.port
+
+        mock_worker.latency = 1.0
+        payload = {"input_ids": [1, 2, 3], "return_logprob": True}
+        client = threading.Thread(
+            target=requests.post, args=(f"{router_env.url}/generate",), kwargs={"json": payload, "timeout": 10.0}
+        )
+        client.start()
+        deadline = time.monotonic() + 5.0
+        while not mock_worker.request_log and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert engine.unregister_from_router() == 1
+        assert mock_worker.url not in router_env.router.enabled_workers
+        client.join()
+        assert engine.unregister_from_router() == 0
