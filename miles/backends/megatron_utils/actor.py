@@ -3,6 +3,7 @@ import random
 import socket
 from argparse import Namespace
 from contextlib import nullcontext
+from typing import Any
 
 import ray
 import torch
@@ -37,6 +38,7 @@ from .lora_utils import is_lora_enabled
 from .model import forward_only, initialize_model_and_optimizer, save, train
 from .parallel import verify_megatron_parallel_state
 from .replay_utils import get_register_replay_list_func
+from .tms_utils import assert_tms_hook_mode_matches_arch
 from .update_weight.common import named_params_and_buffers
 from .update_weight.update_weight_from_distributed.broadcast import UpdateWeightFromDistributed
 from .update_weight.update_weight_from_distributed.p2p import UpdateWeightP2P
@@ -93,6 +95,20 @@ class MegatronTrainRayActor(TrainRayActor):
         dist.barrier(group=get_gloo_group())
 
         if args.offload_train:
+            # MILES_TMS_HOOK_MODE=torch switches torch_memory_saver into
+            # PyTorch's CUDAPluggableAllocator path, avoiding the
+            # LD_PRELOAD libc malloc hook that segfaults during
+            # build_cpu_bucket_cache on CUDA 12.9 / Blackwell. Must be
+            # set BEFORE any tms call that triggers _ensure_initialized.
+            import os as _os
+
+            mode = _os.environ.get("MILES_TMS_HOOK_MODE")
+            # Fail fast on the preload-on-Blackwell segfault: a clear, actionable
+            # error beats a tracebackless SIGSEGV during build_cpu_bucket_cache.
+            assert_tms_hook_mode_matches_arch(mode)
+            if mode in ("torch", "preload"):
+                logger.info(f"Set torch_memory_saver.hook_mode to {mode!r}")
+                torch_memory_saver.hook_mode = mode  # type: ignore[assignment]
             if (x := args.train_memory_margin_bytes) > 0:
                 # --train-memory-margin-bytes can tune this
                 logger.info(f"Set torch_memory_saver.memory_margin_bytes to {x}")
@@ -197,12 +213,26 @@ class MegatronTrainRayActor(TrainRayActor):
     def sleep(self) -> None:
         assert self.args.offload_train
 
+        # MILES_SKIP_TMS_PAUSE=1 turns sleep/wake_up into a near no-op:
+        # don't destroy the process groups (subsequent Phase A steps
+        # call dist.get_rank() and the cache_owner sync uses NCCL), and
+        # don't call torch_memory_saver.pause (crashes on CUDA 12.9 /
+        # Blackwell + tms 0.0.9). 0.5B fits 32GB without aggressive
+        # offload, so skipping is fine for the smoke.
+        import os as _os
+
+        skip_tms = _os.environ.get("MILES_SKIP_TMS_PAUSE") == "1"
+
         clear_memory(clear_host_memory=True)
         print_memory("before offload model")
-        destroy_process_groups()
+        if not skip_tms:
+            destroy_process_groups()
 
         tag = "default" if is_lora_enabled(self.args) else None
-        torch_memory_saver.pause(tag=tag)
+        if not skip_tms:
+            torch_memory_saver.pause(tag=tag)
+        else:
+            torch.cuda.empty_cache()
 
         print_memory("after offload model")
 
@@ -215,10 +245,16 @@ class MegatronTrainRayActor(TrainRayActor):
         print_memory("before wake_up model")
 
         tag = "default" if is_lora_enabled(self.args) else None
-        torch_memory_saver.resume(tag=tag)
+        import os as _os
+
+        skip_tms = _os.environ.get("MILES_SKIP_TMS_PAUSE") == "1"
+
+        if not skip_tms:
+            torch_memory_saver.resume(tag=tag)
 
         clear_memory()
-        reload_process_groups()
+        if not skip_tms:
+            reload_process_groups()
         print_memory("after wake_up model")
 
     def _switch_model(self, target_tag: str) -> None:
@@ -555,6 +591,455 @@ class MegatronTrainRayActor(TrainRayActor):
 
         if self.args.offload_train:
             destroy_process_groups()
+
+    # ------------------------------------------------------------------
+    # F4 sender-side API (RLix mode) — top-level Ray methods consumed by
+    # MilesModelUpdateService.run_sync_session via a single composite RPC
+    # in iter 12. This iter (11) lands the cache build + cache_owner role
+    # report only; the run_sync_session composite Ray method itself is
+    # iter 12's concern.
+    #
+    # F18 cache_owner uniqueness: exactly one rank reports
+    # is_cache_owner=True at init Step 6.5 (pp0 + dp0 + tp0 + cp0). Other
+    # ranks participate in the collective gather (so the cache_owner can
+    # produce HF-format weights) but discard the resulting tensors and
+    # advance their own _cache_ready_step pointer in lockstep.
+    # ------------------------------------------------------------------
+
+    def _ensure_cpu_bucket_cache(self):
+        """Lazily initialize the per-rank :class:`CPUBucketCache`.
+
+        Constructed once and reused across every training step's bucket
+        rebuild. Bucket size cap comes from
+        ``args.miles_model_update_bucket_size_mb`` (cf. F10 S2/S3a-2
+        startup checks).
+        """
+        if not hasattr(self, "_cpu_bucket_cache") or self._cpu_bucket_cache is None:
+            from .update_weight.cpu_bucket_cache import CPUBucketCache
+
+            max_bytes = int(self.args.miles_model_update_bucket_size_mb) * 1024 * 1024
+            self._cpu_bucket_cache = CPUBucketCache(max_bucket_size_bytes=max_bytes)
+            # F20: bucket build / sync session each acquire this lock for
+            # the whole critical section (single-method-single-critical-
+            # section). Cross-RPC locking is forbidden (Layer 1 / F04).
+            import threading as _threading
+
+            self._cache_lock = _threading.Lock()
+        return self._cpu_bucket_cache
+
+    @staticmethod
+    def _is_cache_owner_rank() -> bool:
+        """F18: exactly one rank returns True (pp0 + dp0 + tp0 + cp0).
+
+        Mirrors the existing
+        ``UpdateWeightFromTensor._is_distributed_src_rank`` predicate so
+        the cache_owner agrees with the existing weight-update sender
+        rank. cp_rank == 0 is implicit when cp_size == 1; the
+        intra_dp_cp.rank predicate already covers it for cp_size > 1.
+        """
+        # ``get_parallel_state`` lives in ``..training_utils.parallel`` (already
+        # imported at module top); ``mpu`` is megatron.core.parallel_state.
+        from megatron.core import parallel_state as mpu
+
+        return (
+            get_parallel_state().intra_dp_cp.rank == 0
+            and mpu.get_tensor_model_parallel_rank() == 0
+            and mpu.get_pipeline_model_parallel_rank() == 0
+        )
+
+    def report_cache_owner_role(self) -> tuple[int, bool]:
+        """Top-level Ray method — return (rank, is_cache_owner) for this rank.
+
+        Called once at init Step 6.5 by ``RayTrainGroup.collect_cache_owner_roles``
+        (iter 15) so the orchestrator can construct the cache_owner-actor
+        handle pair the :class:`MilesModelUpdateService` needs.
+        """
+        return int(dist.get_rank()), bool(self._is_cache_owner_rank())
+
+    def build_cpu_bucket_cache(self, step: int) -> int:
+        """F4 build: gather HF-format weights into CPU buckets for `step`.
+
+        Reuses the existing ``HfWeightIteratorBase`` pipeline so the
+        produced tensors are full-shape HF-named (PP broadcast + EP
+        broadcast + TP all-gather + ``convert_to_hf`` already applied).
+        Plain ``named_params_and_buffers`` would only iterate per-rank
+        Megatron shards — wrong for the F4 receiver which expects whole
+        HF-format weights by name.
+
+        Every rank participates in the gather (so the cache_owner sees a
+        complete set). Only the cache_owner stores the resulting tensors;
+        other ranks call ``put_empty_step`` so their
+        ``_cache_ready_step`` pointer matches.
+
+        ``step == -1`` is the init bootstrap path (base from-checkpoint
+        weights); ``step >= 0`` is a post-training-step refresh.
+
+        Returns the published step (echoed for caller logging).
+        """
+        from .update_weight.cpu_bucket_cache import BucketEntry
+        from .update_weight.hf_weight_iterator_base import HfWeightIteratorBase
+
+        cache = self._ensure_cpu_bucket_cache()
+        is_owner = self._is_cache_owner_rank()
+
+        # Construct the HF iterator the same way self.weight_updater does
+        # internally, so the cache_owner sees identical name/shape/dtype
+        # conventions to the existing standalone broadcast path.
+        iterator = HfWeightIteratorBase.create(
+            self.args,
+            self.model,
+            model_name=(
+                type(self.hf_config).__name__.lower()
+                if self.args.model_name is None
+                else self.args.model_name
+            ),
+            quantization_config=getattr(self.hf_config, "quantization_config", None),
+        )
+        # The HF iterator pulls megatron-local weights from the same
+        # weights_backuper used by the standalone path; reuse the
+        # 'actor' tag so the rebuilt cache reflects the current actor
+        # weights.
+        megatron_local_weights = self.weights_backuper.get("actor")
+
+        with self._cache_lock:
+            if not is_owner:
+                # Non-owner ranks must still drive the collective gather
+                # (each chunk is implicitly cross-rank inside
+                # _get_megatron_full_params + all_gather_params_async),
+                # but they discard the resulting tensors and advance
+                # their pointer in lockstep.
+                for _ in iterator.get_hf_weight_chunks(megatron_local_weights):
+                    pass
+                cache.put_empty_step(int(step))
+                return int(step)
+
+            # F4 bucket layout (cache_owner only): pack (name, tensor)
+            # pairs into buckets up to max_bucket_size_bytes each. The
+            # iterator yields chunks of (name, hf_tensor); tensors come
+            # back on the GPU device (cuda.current_device()) for the
+            # standalone broadcast path, so we materialize to CPU here
+            # before storing — BucketEntry rejects CUDA tensors per the
+            # cpu_serialize transport contract.
+            max_bytes = cache.max_bucket_size_bytes
+            buckets: list[BucketEntry] = []
+            current: dict[str, torch.Tensor] = {}
+            current_bytes = 0
+            current_elements = 0
+            current_idx = 0
+            for chunk in iterator.get_hf_weight_chunks(megatron_local_weights):
+                for name, tensor in chunk:
+                    if not isinstance(tensor, torch.Tensor):
+                        continue
+                    if tensor.is_cuda:
+                        tensor = tensor.detach().to("cpu")
+                    tensor_bytes = tensor.element_size() * tensor.numel()
+                    if current_bytes + tensor_bytes > max_bytes and current:
+                        buckets.append(
+                            BucketEntry(
+                                bucket_index=current_idx,
+                                params=current,
+                                size_bytes=current_bytes,
+                                element_count=current_elements,
+                            )
+                        )
+                        current_idx += 1
+                        current = {}
+                        current_bytes = 0
+                        current_elements = 0
+                    current[name] = tensor
+                    current_bytes += tensor_bytes
+                    current_elements += tensor.numel()
+            if current:
+                buckets.append(
+                    BucketEntry(
+                        bucket_index=current_idx,
+                        params=current,
+                        size_bytes=current_bytes,
+                        element_count=current_elements,
+                    )
+                )
+
+            cache.put_step(int(step), buckets)
+        return int(step)
+
+    def run_sync_session(self, plan) -> int:
+        """F4 sender-side composite RPC — single top-level Ray method.
+
+        Per scope F04 (Layer 1 forbidden) the cache_owner exposes ONE
+        top-level Ray method for transporting a sync session; helpers
+        (per-engine cpu_serialize, NCCL group setup/broadcast/destroy)
+        are in-method private helpers, NOT separate Ray RPCs. The
+        ``_cache_lock`` is held for the whole transport phase so the
+        bucket list snapshot + payload generation cannot be torn by a
+        concurrent build_cpu_bucket_cache.
+
+        ``plan`` is a plain mapping (per cozy-plan §Shared protocol
+        contract — RLix may use a frozen dataclass internally but
+        crosses the Ray boundary as ``dict[str, Any]`` so MILES has
+        zero RLix import dependency). Required keys:
+
+          - ``sync_id``: opaque str, traced through SGLang receiver logs.
+          - ``version``: int weight version; -1 means base from-init.
+          - ``group_name``: str, NCCL collective group name.
+          - ``master_addr``: str, NCCL master rendezvous host.
+          - ``master_port``: int, NCCL master rendezvous port (must
+            be != 0 per F26 / scope C16).
+          - ``timeout_s``: float (currently advisory; bounded
+            asyncio.wait_for is enforced by service.sync_selected_workers).
+          - ``target_handles``: dict[engine_index, ray_actor_handle]
+            populated by service from manager.get_engine_handles.
+          - ``cpu_serialize_local_ranks``: set[int] — engine indices that
+            receive via the cpu_serialize tmpfs path.
+          - ``broadcast_local_ranks``: set[int] — engine indices that
+            receive via the NCCL broadcast non-colocate path.
+          - ``comm_ranks``: dict[engine_index, int] — per-engine NCCL
+            rank within the dynamic broadcast group (cache_owner ==
+            rank 0).
+
+        Non-cache_owner ranks raise: only the cache_owner has the bucket
+        data and may drive transport. The MilesModelUpdateService picks
+        the right actor handle via report_cache_owner_role.
+        """
+        if not self._is_cache_owner_rank():
+            raise RuntimeError(
+                "run_sync_session called on non-cache_owner rank "
+                f"({dist.get_rank()}); service.sync_selected_workers must "
+                "drive only the cache_owner actor (selected via "
+                "report_cache_owner_role at init Step 6.5)."
+            )
+
+        if not isinstance(plan, dict):
+            raise TypeError(
+                f"run_sync_session expects plan as a dict (cross-Ray-boundary "
+                f"plain mapping); got {type(plan).__name__}"
+            )
+
+        required = (
+            "sync_id",
+            "version",
+            "group_name",
+            "master_addr",
+            "master_port",
+            "timeout_s",
+            "target_handles",
+            "cpu_serialize_local_ranks",
+            "broadcast_local_ranks",
+            "comm_ranks",
+            "world_size",
+        )
+        missing = [k for k in required if k not in plan]
+        if missing:
+            raise KeyError(f"run_sync_session plan missing keys: {missing}")
+
+        sync_id = str(plan["sync_id"])
+        version = int(plan["version"])
+        group_name = str(plan["group_name"])
+        master_addr = str(plan["master_addr"])
+        master_port = int(plan["master_port"])
+        if master_port == 0:
+            raise ValueError(
+                "F26 / C16: master_port=0 forbidden (other ranks cannot "
+                "discover the ephemeral port); MilesModelUpdateService.run "
+                "must claim a deterministic port via SharedStorage."
+            )
+        target_handles: dict[int, Any] = dict(plan["target_handles"])
+        cpu_serialize_local_ranks: set[int] = set(plan["cpu_serialize_local_ranks"])
+        broadcast_local_ranks: set[int] = set(plan["broadcast_local_ranks"])
+        comm_ranks: dict[int, int] = dict(plan["comm_ranks"])
+        world_size: int = int(plan["world_size"])
+
+        cache = self._ensure_cpu_bucket_cache()
+        with self._cache_lock:
+            # Single-ready-slot supersession guard: a newer step may have
+            # been built (discarding the requested one) while this sync RPC
+            # was in flight — e.g. an expand-sync dispatched with a
+            # snapshot version racing the next after_training publish
+            # (observed: expand sync v=0 vs ready_step=1 → KeyError →
+            # scheduler-loop death). Syncing the LATEST step is correct
+            # for every caller (engines must end on current weights); the
+            # actual version is returned so the service publishes truth.
+            # ready < requested stays a hard error (real ordering bug).
+            ready = cache.cache_ready_step
+            if ready is not None and int(ready) > int(version):
+                logger.warning(
+                    "run_sync_session sync_id=%s: requested step=%s superseded by "
+                    "ready_step=%s while in flight — syncing %s instead",
+                    sync_id, version, ready, ready,
+                )
+                version = int(ready)
+            buckets = cache.get_step(version)
+            if not buckets:
+                logger.info(
+                    "run_sync_session sync_id=%s version=%s found 0 buckets — empty publish",
+                    sync_id,
+                    version,
+                )
+                return version
+
+            # Path A: cpu_serialize per-engine RPC (tmpfs payload). The
+            # wrapper owns the tmpfs file lifecycle (try/finally
+            # os.unlink) per scope F28; payload is materialized once
+            # per (bucket, engine) pair so peak /dev/shm = 1× bucket
+            # size (serial per-bucket receiver invocation).
+            for bucket in buckets:
+                if not cpu_serialize_local_ranks:
+                    break
+                self._dispatch_cpu_serialize_bucket(
+                    sync_id=sync_id,
+                    bucket=bucket,
+                    target_handles={
+                        idx: target_handles[idx]
+                        for idx in cpu_serialize_local_ranks
+                        if idx in target_handles
+                    },
+                )
+
+            # Path B: NCCL broadcast non-colocate path. Set up a dynamic
+            # group with TCP rendezvous, broadcast each bucket from
+            # cache_owner (rank 0), and tear the group down after the
+            # last bucket. F25: warmup allreduce on every CREATE; F26
+            # already enforced master_port != 0 above; F03/Anti-regression
+            # invariant #3: is_group_exist no-op guard on destroy is
+            # provided by SGLangEngine.destroy_collective_group.
+            if broadcast_local_ranks:
+                self._dispatch_nccl_broadcast(
+                    sync_id=sync_id,
+                    buckets=buckets,
+                    target_handles={
+                        idx: target_handles[idx]
+                        for idx in broadcast_local_ranks
+                        if idx in target_handles
+                    },
+                    group_name=group_name,
+                    master_addr=master_addr,
+                    master_port=master_port,
+                    comm_ranks=comm_ranks,
+                    world_size=world_size,
+                )
+
+        return version
+
+    def _dispatch_cpu_serialize_bucket(
+        self,
+        *,
+        sync_id: str,
+        bucket,  # BucketEntry
+        target_handles: dict[int, Any],
+    ) -> None:
+        """In-method helper: cpu_serialize one bucket to its target engines.
+
+        Iter 12 establishes the dispatch shape; the actual SGLang
+        receiver methods (update_weights_from_cpu_bucket, route
+        registration) land in iter 13. For now, drive the per-engine
+        RPC with payload_bytes (Ray auto-derefs ObjectRef at the top
+        level; we pass bytes directly so there is no double-deref).
+        """
+        if not target_handles:
+            return
+        # Serialize once per bucket: torch.save into a bytes buffer.
+        # Iter 13 wraps this onto tmpfs; for iter 12 the bytes form is
+        # sufficient for the dispatch shape.
+        import io as _io
+
+        buffer = _io.BytesIO()
+        torch.save(dict(bucket.params), buffer)
+        payload_bytes = buffer.getvalue()
+        # Per-engine RPC, serial per-bucket so peak /dev/shm = 1x bucket
+        # (cf. scope F28 tmpfs lifecycle).
+        for engine_index, handle in target_handles.items():
+            ray.get(
+                handle.update_weights_from_cpu_bucket.remote(
+                    payload_bytes=payload_bytes,
+                    bucket_index=int(bucket.bucket_index),
+                    sync_id=sync_id,
+                )
+            )
+
+    def _dispatch_nccl_broadcast(
+        self,
+        *,
+        sync_id: str,
+        buckets,
+        target_handles: dict[int, Any],
+        group_name: str,
+        master_addr: str,
+        master_port: int,
+        comm_ranks: dict[int, int],
+        world_size: int,
+    ) -> None:
+        """In-method helper: dynamic NCCL broadcast of bucket payloads.
+
+        **MILES-side self-guard (cross-cutting review P1-8)**: the sender-
+        side ``init_process_group`` + per-bucket ``dist.broadcast`` +
+        ``dist.destroy_process_group`` is NOT yet wired here. The
+        receiver-side fan-out below (``setup_collective_group`` +
+        ``broadcast_parameter`` + ``destroy_collective_group``) would
+        block forever on ``init_weights_update_group`` waiting for an
+        absent rank-0 sender. Until the sender path lands, refuse to
+        even attempt the receiver-side setup so MILES does not depend
+        on the RLix-side service guard for safety. The MILES contract
+        is "zero RLix import dependency"; MILES must self-guard.
+        """
+        if not target_handles:
+            return
+        raise NotImplementedError(
+            "broadcast transport requires sender-side NCCL "
+            "(init_process_group + dist.broadcast on the cache_owner). "
+            "Until the sender-side path lands, plans must route every "
+            "target through cpu_serialize. MilesModelUpdateService "
+            "already raises in iter 19/20; this MILES-side guard makes "
+            "the same invariant explicit at the receiver fan-out."
+        )
+        if world_size <= 0:
+            raise ValueError(
+                f"_dispatch_nccl_broadcast requires world_size > 0; got {world_size}"
+            )
+        # Receiver-side group create with the same world_size value the
+        # sender uses (cache_owner == rank 0, plus one entry per
+        # receiver engine that participates in the broadcast).
+        ray.get(
+            [
+                handle.setup_collective_group.remote(
+                    group_name=group_name,
+                    master_addr=master_addr,
+                    master_port=master_port,
+                    rank=comm_ranks[engine_index],
+                    world_size=int(world_size),
+                )
+                for engine_index, handle in target_handles.items()
+            ]
+        )
+        try:
+            for bucket in buckets:
+                # Per-bucket metadata for SGLang's
+                # update_weights_from_distributed admin route.
+                names: list[str] = []
+                dtypes: list[str] = []
+                shapes: list[list[int]] = []
+                for name, tensor in bucket.params.items():
+                    names.append(name)
+                    dtypes.append(str(tensor.dtype).replace("torch.", ""))
+                    shapes.append(list(tensor.shape))
+                ray.get(
+                    [
+                        handle.broadcast_parameter.remote(
+                            sync_id=sync_id,
+                            bucket_index=int(bucket.bucket_index),
+                            group_name=group_name,
+                            names=names,
+                            dtypes=dtypes,
+                            shapes=shapes,
+                        )
+                        for handle in target_handles.values()
+                    ]
+                )
+        finally:
+            ray.get(
+                [
+                    handle.destroy_collective_group.remote(group_name=group_name)
+                    for handle in target_handles.values()
+                ]
+            )
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:
         old_args = self.args.load, self.args.no_load_optim, self.args.no_load_rng, self.args.finetune

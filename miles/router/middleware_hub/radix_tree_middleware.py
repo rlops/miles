@@ -9,6 +9,7 @@ from starlette.responses import Response
 from miles.utils.http_utils import post
 from miles.utils.mask_utils import get_response_lengths
 from miles.utils.processing_utils import load_tokenizer
+from miles.utils.rlix_validation import is_rlix_mode
 from miles.utils.types import Sample
 
 from .radix_tree import StringRadixTrie
@@ -58,6 +59,20 @@ async def _materialize_response(resp):
 
 class RadixTreeMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, *, router):
+        # F103 / C17 — RLix mode disables RadixTreeMiddleware. The middleware
+        # bypasses the router's _use_url path so the F3 admission lifecycle
+        # cannot enforce scheduler-preempt classification, and the prefix-
+        # cache state would survive scheduler shrink/expand. Re-enabling
+        # under RLix mode requires a partial_rollout + radix_tree adapter
+        # (not in scope for any current milestone).
+        if is_rlix_mode():
+            raise RuntimeError(
+                "RadixTreeMiddleware is forbidden in RLix mode "
+                "(RLIX_CONTROL_PLANE=rlix). partial_rollout + radix_tree "
+                "compatibility is follow-up after the main RLix path "
+                "stabilizes; remove RadixTreeMiddleware from "
+                "args.miles_router_middleware_paths."
+            )
         super().__init__(app)
         self.router = router
         self.args = router.args

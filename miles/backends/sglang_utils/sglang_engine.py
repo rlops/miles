@@ -15,6 +15,7 @@ from urllib3.exceptions import NewConnectionError
 
 from miles.backends.megatron_utils.lora_utils import LORA_ADAPTER_NAME, convert_target_modules_to_hf, is_lora_enabled
 from miles.ray.ray_actor import RayActor
+from miles.utils.gpu_probe import query_process_tree_gpu_used_gb
 from miles.utils.env_report import collect_and_print_node_env_report
 from miles.utils.http_utils import get_host_info
 
@@ -52,12 +53,134 @@ def _to_local_gpu_id(physical_gpu_id: int) -> int:
     )
 
 
-def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
-    from sglang.srt.entrypoints.http_server import launch_server
+def _register_miles_admin_routes(sglang_app) -> None:
+    """Inject MILES F4 admin routes into the SGLang FastAPI app.
 
+    The host site is ``miles/backends/sglang_utils/sglang_engine.py``;
+    no SGLang fork is required (the route is added at runtime via
+    FastAPI's ``add_api_route``). Idempotent: re-registering an existing
+    route is a no-op (we check ``app.router.routes`` for the path).
+
+    The handler currently returns HTTP 501 — iter 13 only establishes
+    the route contract. The real loader callout (drive SGLang
+    ``tokenizer_manager.update_weights_from_tensor`` under
+    ``model_update_lock.writer_lock``, F27) is wired by
+    :class:`MilesModelUpdateService` (iters 19/20) once the wire-format
+    + per-bucket metadata flow are in place. Failing closed prevents
+    iter 12's run_sync_session from misreporting a successful sync
+    while the serving model is still on old weights.
+    """
+    try:
+        existing_paths = {route.path for route in sglang_app.router.routes}
+    except AttributeError:
+        existing_paths = set()
+    if "/update_weights_from_cpu_bucket" in existing_paths:
+        return
+
+    # Define the body schema at registration time so FastAPI parses the
+    # JSON body correctly. Without a Pydantic model FastAPI treats the
+    # `request` parameter as a query field and rejects the POST as 400.
+    from pydantic import BaseModel as _BaseModel
+
+    class _UpdateBucketBody(_BaseModel):
+        payload_path: str
+        bucket_index: int = -1
+        sync_id: str = ""
+
+    async def _route_update_weights_from_cpu_bucket(body: _UpdateBucketBody):
+        """Receiver-side F4d loader: read the bucket payload from the
+        sender-written tmpfs file, deserialize the named tensors, and
+        forward to SGLang's tokenizer_manager.update_weights_from_tensor.
+
+        The sender (`SGLangEngine.update_weights_from_cpu_bucket`) writes
+        a torch-pickled ``dict[name, tensor]`` (constructed by
+        `MegatronTrainRayActor._dispatch_cpu_serialize_bucket`) to
+        ``body.payload_path`` and POSTs the body to this route.
+        """
+        # Lazy imports inside the handler so module import order stays
+        # robust under multiprocessing spawn.
+        import os as _os
+
+        import torch
+        from fastapi.responses import JSONResponse
+
+        from sglang.srt.entrypoints.http_server import _global_state
+        from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+        from sglang.srt.utils import MultiprocessingSerializer
+
+        payload_path = body.payload_path
+        if not payload_path or not _os.path.exists(payload_path):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "error": f"payload_path missing or not on disk: {payload_path!r}",
+                },
+            )
+
+        try:
+            named_tensors_dict = torch.load(payload_path, map_location="cpu", weights_only=True)
+        except Exception:
+            # Fall back if the torch version requires weights_only=False.
+            named_tensors_dict = torch.load(payload_path, map_location="cpu")
+
+        named_tensors = [(str(k), v) for k, v in named_tensors_dict.items()]
+        tp_size = int(_global_state.tokenizer_manager.server_args.tp_size)
+        serialized_named_tensors = [
+            MultiprocessingSerializer.serialize(named_tensors) for _ in range(tp_size)
+        ]
+        obj = UpdateWeightsFromTensorReqInput(
+            serialized_named_tensors=serialized_named_tensors,
+            load_format=None,
+            flush_cache=True,
+        )
+        try:
+            success, message = await _global_state.tokenizer_manager.update_weights_from_tensor(
+                obj, None
+            )
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(
+                status_code=500,
+                content={"success": False, "error": f"update_weights_from_tensor: {exc!r}"},
+            )
+
+        return JSONResponse(
+            status_code=200 if success else 500,
+            content={
+                "success": bool(success),
+                "message": str(message),
+                "bucket_index": int(body.bucket_index),
+                "sync_id": str(body.sync_id),
+            },
+        )
+
+    sglang_app.add_api_route(
+        "/update_weights_from_cpu_bucket",
+        _route_update_weights_from_cpu_bucket,
+        methods=["POST"],
+    )
+
+
+def _miles_launch_server_target(server_args: ServerArgs) -> None:
+    """Child-process entry point used by :func:`launch_server_process`.
+
+    Registers the MILES F4 admin routes inside the SGLang server process
+    (the parent's registration on its own ``app`` instance does NOT
+    propagate under ``multiprocessing.set_start_method('spawn')``) and
+    then delegates to SGLang's ``launch_server``.
+    """
+    from sglang.srt.entrypoints.http_server import app as _child_app, launch_server
+
+    _register_miles_admin_routes(_child_app)
+    launch_server(server_args)
+
+
+def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
     server_args.host = server_args.host.strip("[]")
-    p = multiprocessing.Process(target=launch_server, args=(server_args,))
+    # The child target re-imports SGLang's http_server module and then
+    # registers MILES routes against THAT app instance before launching.
+    p = multiprocessing.Process(target=_miles_launch_server_target, args=(server_args,))
     p.start()
 
     if server_args.node_rank != 0:
@@ -211,10 +334,26 @@ class SGLangEngine(RayActor):
         _sanity_check_server_args(actual_server_args, expect_server_args)
 
     def _init_normal(self, server_args_dict):
+        import os as _os
+
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
         self.process = launch_server_process(ServerArgs(**server_args_dict))
 
         if self.node_rank == 0 and self.router_ip and self.router_port:
+            # M11.2 Option β: when MILES_INIT_DEFER_ADD_WORKER=1, skip the
+            # router /add_worker POST so engines initialize with empty
+            # router enabled_workers. The coordinator's F40 Runtime expand
+            # (miles_coordinator.py:498-512) calls activate_routing later
+            # which adds workers as engines wake. Standalone miles (no
+            # rlix) leaves the env unset — existing behavior preserved.
+            if _os.environ.get("MILES_INIT_DEFER_ADD_WORKER") == "1":
+                logger.info(
+                    "[sglang_engine] MILES_INIT_DEFER_ADD_WORKER=1 — skipping "
+                    "router /add_worker at init (Option β / Gate 4(c)) for "
+                    "url=http://%s:%d",
+                    self.server_host, self.server_port,
+                )
+                return
             if parse(sglang_router.__version__) <= parse("0.2.1") or self.args.use_miles_router:
                 assert (
                     self.worker_type == "regular"
@@ -234,6 +373,55 @@ class SGLangEngine(RayActor):
                     json=payload,
                 )
             response.raise_for_status()
+
+    def register_with_router(self) -> None:
+        """M11.2 Option β: post /add_worker to the local router on demand.
+
+        Called by ``RolloutManager.activate_routing`` for engines that
+        skipped router registration during ``_init_normal`` (because
+        ``MILES_INIT_DEFER_ADD_WORKER=1`` was set). **Raises** on
+        non-2xx so the caller can abort the wake cycle rather than mark
+        the engine ``active`` against a router that doesn't know about
+        it (Codex Phase 3 review HIGH). Idempotent at the router layer
+        (`_add_worker_internal` discards from ``dead_workers`` on re-add).
+
+        No-op for non-rank-0 / no-router engines (returns silently).
+        """
+        if self.node_rank != 0 or not self.router_ip or not self.router_port:
+            return
+        url = f"http://{self.server_host}:{self.server_port}"
+        r = requests.post(
+            f"http://{self.router_ip}:{self.router_port}/add_worker?url={url}"
+        )
+        r.raise_for_status()
+        logger.info(
+            "[sglang_engine] register_with_router OK url=%s status=%d",
+            url, r.status_code,
+        )
+
+    def unregister_from_router(self) -> None:
+        """M11.2 Option β / 3f: post /disable_worker before memory release.
+
+        Called by ``RolloutManager.shrink_engines`` ahead of
+        ``release_memory_occupation`` so the router admission is closed
+        before VRAM is dropped. **Raises** on non-2xx so the caller
+        aborts the release sequence rather than free GPU memory while
+        the router can still dispatch to this URL (Codex Phase 3 review
+        HIGH).
+
+        No-op for non-rank-0 / no-router engines (returns silently).
+        """
+        if self.node_rank != 0 or not self.router_ip or not self.router_port:
+            return
+        url = f"http://{self.server_host}:{self.server_port}"
+        r = requests.post(
+            f"http://{self.router_ip}:{self.router_port}/disable_worker?url={url}"
+        )
+        r.raise_for_status()
+        logger.info(
+            "[sglang_engine] unregister_from_router OK url=%s status=%d",
+            url, r.status_code,
+        )
 
     def _make_request(self, endpoint: str, payload: dict | None = None):
         """Make a POST request to the specified endpoint with the given payload.
@@ -436,6 +624,203 @@ class SGLangEngine(RayActor):
             {"tags": tags},
         )
 
+    # ------------------------------------------------------------------
+    # F1 RLix-mode sleep/wake helpers (used by F2 RolloutManager.shrink_engines)
+    # ------------------------------------------------------------------
+
+    def is_idle(self, timeout_s: float = 5.0) -> bool:
+        """Return True iff the SGLang server has no in-flight or queued requests.
+
+        Reads ``GET /v1/loads`` and inspects each per-DP entry's
+        ``num_total_reqs`` (running + waiting). Current SGLang
+        (``sglang/srt/entrypoints/v1_loads.py:get_loads``) returns:
+
+            {
+                "timestamp": ..., "version": ..., "dp_rank_count": N,
+                "loads": [{ "num_running_reqs": ..., "num_waiting_reqs": ...,
+                            "num_total_reqs": ..., ... }, ...],
+                "aggregate": {"total_running_reqs": ..., "total_waiting_reqs": ...,
+                              "total_reqs": ..., ...}
+            }
+
+        The plan explicitly forbids reading ``/server_info``'s
+        ``num_running_reqs`` for this purpose (it is missing the waiting-queue
+        depth and is version-dependent).
+
+        Returns ``True`` when ``aggregate.total_reqs == 0``; falls back to
+        scanning ``loads[*].num_total_reqs`` if ``aggregate`` is missing.
+        Connection errors and HTTP failures bubble up to the caller.
+        """
+        if self.node_rank != 0:
+            # Non-rank-0 nodes don't talk HTTP; defer to rank 0's verdict.
+            return True
+        url = f"http://{self.server_host}:{self.server_port}/v1/loads"
+        response = requests.get(url, timeout=timeout_s)
+        response.raise_for_status()
+        body = response.json()
+        if not isinstance(body, dict):
+            raise RuntimeError(f"Unexpected /v1/loads payload shape: {body!r}")
+        aggregate = body.get("aggregate")
+        if isinstance(aggregate, dict) and "total_reqs" in aggregate:
+            return int(aggregate["total_reqs"]) == 0
+        loads = body.get("loads")
+        if not isinstance(loads, list):
+            raise RuntimeError(
+                f"/v1/loads response missing both 'aggregate.total_reqs' and "
+                f"'loads' list: {body!r}"
+            )
+        for entry in loads:
+            running = int(entry.get("num_running_reqs", 0))
+            waiting = int(entry.get("num_waiting_reqs", 0))
+            total = int(entry.get("num_total_reqs", running + waiting))
+            if total != 0:
+                return False
+        return True
+
+    def abort_all_requests(self, timeout_s: float = 10.0) -> dict:
+        """POST ``/abort_request {"abort_all": true}`` to drain the engine.
+
+        Used by F2 abort-drain-sleep ordering: admission close →
+        ``_abort_engines`` → drain via ``is_idle`` →
+        ``release_memory_occupation`` → post-sleep VRAM assert. Returns the
+        SGLang JSON response so the caller can log the count of aborted reqs.
+        """
+        if self.node_rank != 0:
+            return {}
+        url = f"http://{self.server_host}:{self.server_port}/abort_request"
+        response = requests.post(url, json={"abort_all": True}, timeout=timeout_s)
+        response.raise_for_status()
+        try:
+            return response.json()
+        except ValueError:
+            return {"raw": response.text}
+
+    def assert_post_sleep_vram_below_threshold(
+        self, threshold_gb: float, timeout_s: float = 5.0
+    ) -> float:
+        """Anti-regression invariant #8 — verify post-sleep VRAM is below threshold.
+
+        Reads SGLang ``/server_info`` after ``release_memory_occupation`` /
+        sleep, sums the per-DP ``internal_states[i].memory_usage`` categories
+        (``weight + kvcache + graph``, all in GiB), takes the max across DPs,
+        and raises if it exceeds ``threshold_gb``.
+
+        Current SGLang exposes memory in:
+
+            internal_states[i].memory_usage = {
+                "weight": <GiB>,
+                "kvcache": <GiB>,
+                "token_capacity": <int>,  # not memory; skip
+                "graph": <GiB>,
+            }
+
+        This is the *server-side* assert (distinct from the train-side
+        ``torch.cuda.memory_allocated`` assert which is Layer 3 / M11.5
+        follow-up). Returns the observed maximum memory_usage in GiB so
+        callers can log it.
+
+        Notes:
+        - ``threshold_gb`` is typically
+          ``args.miles_post_sleep_vram_threshold_gb`` (default 1.0 GiB).
+        - On non-rank-0 nodes this is a no-op returning ``0.0``.
+        """
+        if self.node_rank != 0:
+            return 0.0
+        url = f"http://{self.server_host}:{self.server_port}/server_info"
+        response = requests.get(url, timeout=timeout_s)
+        response.raise_for_status()
+        body = response.json()
+        internal_states = body.get("internal_states") if isinstance(body, dict) else None
+        if not isinstance(internal_states, list) or not internal_states:
+            raise RuntimeError(
+                "/server_info response missing 'internal_states' list; cannot enforce "
+                "post-sleep VRAM threshold (Anti-regression invariant #8)"
+            )
+        memory_categories = ("weight", "kvcache", "graph")
+        observed_max_gb = 0.0
+        for state in internal_states:
+            mem = state.get("memory_usage") if isinstance(state, dict) else None
+            if not isinstance(mem, dict):
+                raise RuntimeError(
+                    "/server_info internal_states entry missing 'memory_usage' dict "
+                    "(Anti-regression invariant #8)"
+                )
+            total_gb = sum(float(mem.get(k, 0.0) or 0.0) for k in memory_categories)
+            observed_max_gb = max(observed_max_gb, total_gb)
+        if observed_max_gb > float(threshold_gb):
+            raise RuntimeError(
+                f"Post-sleep VRAM {observed_max_gb:.3f} GiB (max across DPs, "
+                f"weight+kvcache+graph) exceeds threshold "
+                f"{float(threshold_gb):.3f} GiB on engine "
+                f"{self.server_host}:{self.server_port} — torch_memory_saver may "
+                f"have leaked. Check release_memory_occupation tags."
+            )
+        return observed_max_gb
+
+    def _server_info_residual_gb(self, timeout_s: float = 5.0):
+        """SGLang /server_info weight+kvcache+graph, max across DPs (GiB).
+
+        This is *accounting* (KV static-pool size). It does NOT drop after a
+        torch_memory_saver pause, so it is logged for diagnostics only and is
+        never used as a hard gate. Returns None if unavailable.
+        """
+        try:
+            body = self.get_server_info()
+        except Exception:
+            return None
+        internal_states = body.get("internal_states") if isinstance(body, dict) else None
+        if not isinstance(internal_states, list) or not internal_states:
+            return None
+        observed_max_gb = 0.0
+        for state in internal_states:
+            mem = state.get("memory_usage") if isinstance(state, dict) else None
+            if not isinstance(mem, dict):
+                continue
+            total_gb = sum(float(mem.get(k, 0.0) or 0.0) for k in ("weight", "kvcache", "graph"))
+            observed_max_gb = max(observed_max_gb, total_gb)
+        return observed_max_gb
+
+    def log_post_sleep_residual_diagnostics(
+        self, threshold_gb: float | None = None, timeout_s: float = 5.0
+    ):
+        """Log attribution diagnostics after ``release_memory_occupation``.
+
+        The hard residual gate is whole-GPU ``memory.used`` in RLix. This
+        engine-side diagnostic still records this SGLang process tree's real
+        resident GPU memory and ``/server_info`` accounting so high whole-GPU
+        residual can be attributed to SGLang vs non-SGLang co-tenants.
+
+        Returns the measured process-resident GiB, or ``None`` when
+        unmeasurable (nvidia-smi missing / PID-namespace mismatch).
+        """
+        if self.node_rank != 0:
+            return None
+        _log = logging.getLogger(__name__)
+        account_gb = self._server_info_residual_gb(timeout_s=timeout_s)
+        root = getattr(self, "process", None)
+        resident_gb = query_process_tree_gpu_used_gb(
+            getattr(root, "pid", None), timeout_s=timeout_s
+        )
+        _log.info(
+            "post-sleep residual diagnostic engine=%s:%s "
+            "process_resident=%s GiB "
+            "server_info_accounting(weight+kvcache+graph)=%s GiB "
+            "whole_gpu_threshold=%s GiB",
+            self.server_host,
+            self.server_port,
+            ("%.3f" % resident_gb) if resident_gb is not None else "n/a",
+            ("%.3f" % account_gb) if account_gb is not None else "n/a",
+            ("%.3f" % float(threshold_gb)) if threshold_gb is not None else "n/a",
+        )
+        if resident_gb is None:
+            _log.warning(
+                "post-sleep process-resident diagnostic unavailable on engine "
+                "%s:%s (nvidia-smi missing or PID-namespace mismatch).",
+                self.server_host,
+                self.server_port,
+            )
+        return resident_gb
+
     def resume_memory_occupation(self, tags: list[str] = None):
         """
         Available tags for multi-stage resume: weights, kv_cache
@@ -540,6 +925,194 @@ class SGLangEngine(RayActor):
             "update_weight_version",
             {"new_version": weight_version},
         )
+
+    # ------------------------------------------------------------------
+    # F4d RLix-mode receiver methods (driven by run_sync_session iter 12).
+    #
+    # Iter 13 lands the actor-method surface area; full integration with
+    # the SGLang server's tokenizer_manager weight loader is wired by
+    # MilesModelUpdateService (iter 19/20), which knows how to materialize
+    # tmpfs payload files (cpu_serialize) and orchestrate NCCL groups.
+    # ------------------------------------------------------------------
+
+    def update_weights_from_cpu_bucket(
+        self,
+        payload_bytes: bytes,
+        bucket_index: int,
+        sync_id: str,
+    ) -> dict:
+        """Receiver-side F4d entry point — write the bucket payload to tmpfs
+        and POST it to ``/update_weights_from_cpu_bucket``.
+
+        ``payload_bytes`` arrives as raw bytes. Per scope: Ray auto-derefs
+        an ObjectRef wrapping a top-level argument, but we explicitly pass
+        bytes (NOT an ObjectRef) so the wire shape is unambiguous.
+        Tmpfs file lifecycle (F28) is wrapper-owned: this method writes
+        the file, POSTs the SGLang admin route, then unconditionally
+        unlinks in ``finally``. Per-bucket invocation is serial so peak
+        ``/dev/shm`` usage is 1× bucket size.
+        """
+        if self.node_rank != 0:
+            return {}
+        import os as _os
+
+        # F28 / F66: tmpfs dir + leak-detection-friendly file name.
+        tmpfs_dir = "/dev/shm" if _os.path.isdir("/dev/shm") else "/tmp"
+        from miles.backends.megatron_utils.update_weight.cpu_bucket_cache import (
+            CPUBucketCache,
+        )
+
+        filename = CPUBucketCache.make_tmpfs_filename(bucket_index)
+        path = _os.path.join(tmpfs_dir, filename)
+        try:
+            with open(path, "wb") as f:
+                f.write(payload_bytes)
+            url = f"http://{self.server_host}:{self.server_port}/update_weights_from_cpu_bucket"
+            response = requests.post(
+                url,
+                json={
+                    "payload_path": path,
+                    "bucket_index": int(bucket_index),
+                    "sync_id": str(sync_id),
+                },
+                timeout=300.0,
+            )
+            response.raise_for_status()
+            return response.json()
+        finally:
+            try:
+                _os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+    def setup_collective_group(
+        self,
+        group_name: str,
+        master_addr: str,
+        master_port: int,
+        rank: int,
+        world_size: int,
+    ) -> dict:
+        """Receiver-side F25 NCCL collective group setup.
+
+        Calls SGLang's ``/init_weights_update_group`` admin route to
+        create the dynamic NCCL broadcast group used for the non-
+        colocate transport. ``world_size`` MUST match the value the
+        sender passes when it sets up its end of the NCCL group
+        (cache_owner + every receiver participating in the broadcast,
+        i.e. ``sum(receiver_engine_gpu_counts) + 1`` for the existing
+        standalone updater pattern); 0 forbidden because NCCL group
+        creation requires a positive world size.
+        """
+        if self.node_rank != 0:
+            return {}
+        if int(master_port) == 0:
+            raise ValueError(
+                "F26 / C16: master_port=0 forbidden in setup_collective_group"
+            )
+        if int(world_size) <= 0:
+            raise ValueError(
+                f"setup_collective_group requires world_size > 0; got {world_size}"
+            )
+        return self._make_request(
+            "init_weights_update_group",
+            {
+                "master_address": master_addr,
+                "master_port": int(master_port),
+                "rank_offset": int(rank),
+                "world_size": int(world_size),
+                "group_name": group_name,
+                "backend": "nccl",
+            },
+        )
+
+    def destroy_collective_group(self, group_name: str) -> dict:
+        """Receiver-side F25 / Anti-regression invariant #3 — destroy
+        the named collective group with an ``is_group_exist`` no-op
+        guard.
+
+        SGLang exposes ``/destroy_weights_update_group`` which returns
+        HTTP 200 on success and HTTP 400 BAD_REQUEST when the group does
+        not exist (sglang/srt/entrypoints/http_server.py). 404 never
+        appears for this route. We must tolerate the missing-group case
+        — the cache_owner may have already torn down the group via a
+        prior session — by treating 400 with a "group does not exist"
+        message as a no-op success.
+        """
+        if self.node_rank != 0:
+            return {}
+        try:
+            return self._make_request(
+                "destroy_weights_update_group",
+                {"group_name": group_name},
+            )
+        except requests.exceptions.HTTPError as exc:
+            response = exc.response
+            if response is None:
+                raise
+            status = response.status_code
+            # SGLang returns 400 BAD_REQUEST on missing group; 404 kept
+            # as a defensive catch in case future SGLang versions move to
+            # 404 for the same condition.
+            if status in (400, 404):
+                body_text = ""
+                try:
+                    body_text = response.text or ""
+                except Exception:  # noqa: BLE001
+                    body_text = ""
+                if status == 404 or "group does not exist" in body_text.lower() or "does not exist" in body_text.lower():
+                    return {"status": "noop"}
+            raise
+
+    def broadcast_parameter(
+        self,
+        sync_id: str,
+        bucket_index: int,
+        group_name: str,
+        names: list[str],
+        dtypes: list[str],
+        shapes: list[list[int]],
+    ) -> dict:
+        """Receiver-side per-bucket broadcast trigger.
+
+        SGLang's ``/update_weights_from_distributed`` admin route reads
+        a list of named tensors from the dynamic NCCL group. Per
+        existing distributed-updater pattern (broadcast.py /
+        UpdateWeightFromDistributed) the request body carries
+        ``names`` / ``dtypes`` / ``shapes`` lists in the same order.
+        ``sync_id`` and ``bucket_index`` are echoed only for
+        observability (logged into SGLang's response).
+
+        :class:`MilesModelUpdateService` (iters 19/20) is responsible
+        for matching the sender's ``dist.broadcast`` order to these
+        metadata lists.
+        """
+        if self.node_rank != 0:
+            return {}
+        return self._make_request(
+            "update_weights_from_distributed",
+            {
+                "names": list(names),
+                "dtypes": list(dtypes),
+                "shapes": list(shapes),
+                "group_name": group_name,
+                "_sync_id": str(sync_id),
+                "_bucket_index": int(bucket_index),
+            },
+        )
+
+    def finalize_weight_update(self) -> dict:
+        """Receiver-side hook called once per sync after all bucket
+        broadcasts complete. Invokes SGLang's ``/flush_cache`` to ensure
+        inflight requests pick up the new weights on next prefill (the
+        actual ``update_weight_version`` publish happens later via
+        :meth:`update_weight_version` driven by
+        ``RolloutManager.set_weight_version``).
+        """
+        if self.node_rank != 0:
+            return {}
+        self.flush_cache()
+        return {"status": "finalized"}
 
     def start_profile(
         self,

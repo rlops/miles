@@ -1,4 +1,5 @@
 import asyncio
+import os
 
 from miles.ray.placement_group import create_placement_groups, create_rollout_manager, create_training_models
 from miles.utils.arguments import parse_args
@@ -8,8 +9,36 @@ from miles.utils.misc import should_run_periodic_action
 from miles.utils.tracking_utils import init_tracking
 
 
+def _assert_standalone_entry(args) -> None:
+    """F11 standalone fail-fast — refuse to run via this entry under RLix mode.
+
+    The RLix entry driver is ``examples/rlix/run_miles_rlix.py``. Standalone
+    code path (this file) MUST NOT be reached when ``RLIX_CONTROL_PLANE=rlix``
+    is set; doing so would silently bypass scheduler-managed sleep/wake and
+    degrade to full-broadcast weight sync.
+
+    Note: classifying partial-overlap topologies from args alone is unsafe at
+    the standalone entry because ``create_placement_groups`` offsets the
+    rollout pool from the actor pool, so zero-based ``train ⊂ infer`` is also
+    true for valid disjoint configs (e.g. 4 actor GPUs +
+    ``--rollout-num-gpus 8``). The env-var guard below is therefore the only
+    standalone-side gate; RLix-mode topology correctness is enforced by
+    ``miles.utils.rlix_validation.assert_rlix_topology`` (C1) inside the RLix
+    entry driver.
+    """
+    del args  # unused; kept for signature stability if future args-based
+              # checks are added that don't mis-fire on standalone configs.
+    if os.environ.get("RLIX_CONTROL_PLANE") == "rlix":
+        raise RuntimeError(
+            "RLIX_CONTROL_PLANE=rlix is set but train_async.py is the standalone "
+            "entry. Use `examples/rlix/run_miles_rlix.py` for RLix-managed "
+            "scheduling, or unset RLIX_CONTROL_PLANE to run standalone."
+        )
+
+
 # The framework supports other asynchronous approaches such as fully async (which is shown in examples/full_async).
 async def train(args):
+    _assert_standalone_entry(args)
     assert not args.colocate, "Colocation is not supported for async training."
     configure_logger()
     # allocate the GPUs

@@ -15,6 +15,7 @@ from miles.utils.environ import enable_experimental_rollout_refactor
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import load_function
+from miles.utils.rlix_validation import apply_rlix_offload_defaults
 
 logger = logging.getLogger(__name__)
 
@@ -1663,6 +1664,51 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             )
             return parser
 
+        def add_rlix_arguments(parser):
+            """RLix-mode tuning args.
+
+            All three are read by F4 / F1 / F10 paths. Defaults match the unified
+            plan (`plans/miles-port-unified-plan.md` §文件改动总清单 row for
+            arguments.py): bucket size 512 MB, post-sleep VRAM threshold 1.0 GB,
+            transport `cuda_ipc`. F10 startup validation forces `cpu_serialize`
+            for M11.1 RLix mode (vast.ai-style restricted containers without
+            `--ipc=host` / `CAP_SYS_PTRACE`); `cuda_ipc` is M11.6 follow-up.
+            """
+            parser.add_argument(
+                "--miles-model-update-bucket-size-mb",
+                type=int,
+                default=512,
+                help=(
+                    "RLix-mode CPU bucket cache size in MiB for F4 weight-refresh "
+                    "transport (cpu_serialize tmpfs payload + NCCL broadcast group). "
+                    "Larger buckets = fewer transports per sync but higher peak "
+                    "/dev/shm + RAM."
+                ),
+            )
+            parser.add_argument(
+                "--miles-post-sleep-vram-threshold-gb",
+                type=float,
+                default=1.0,
+                help=(
+                    "Post-sleep / post-offload SGLang server-side VRAM threshold in GiB "
+                    "(read from /server_info `memory_usage`). Anti-regression invariant "
+                    "#8: assert below this value after every sleep / release_memory_occupation "
+                    "to detect torch_memory_saver leak before the next training step."
+                ),
+            )
+            parser.add_argument(
+                "--model-update-transport",
+                type=str,
+                default="cuda_ipc",
+                choices=["cuda_ipc", "cpu_serialize"],
+                help=(
+                    "RLix-mode F4 transport for selective model-update colocate path. "
+                    "M11.1 RLix mode forces `cpu_serialize` (F10 startup fail-fast); "
+                    "`cuda_ipc` is M11.6 follow-up requiring smoke-test capability check."
+                ),
+            )
+            return parser
+
         def add_user_provided_function_arguments(parser):
             args_partial, _ = parser.parse_known_args()
             for path in [
@@ -1710,6 +1756,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
         parser = add_prefill_decode_disaggregation_arguments(parser)
         parser = add_ci_arguments(parser)
         parser = add_custom_megatron_plugins_arguments(parser)
+        parser = add_rlix_arguments(parser)
         if enable_experimental_rollout_refactor():
             parser = add_user_provided_function_arguments(parser)
 
@@ -2080,6 +2127,10 @@ def miles_validate_args(args):
         args.offload_train = False
     if args.offload_rollout is None:
         args.offload_rollout = False
+
+    # RLix-mode: force offload_rollout on so SGLang launches with
+    # enable_memory_saver and shrink_engines can actually release VRAM.
+    apply_rlix_offload_defaults(args)
 
     if args.offload_train:
         args.disable_grad_buffers_cpu_backup = True
