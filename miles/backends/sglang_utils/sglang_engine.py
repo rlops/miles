@@ -649,13 +649,19 @@ class SGLangEngine(RayActor):
 
         Returns ``True`` when ``aggregate.total_reqs == 0``; falls back to
         scanning ``loads[*].num_total_reqs`` if ``aggregate`` is missing.
-        Connection errors and HTTP failures bubble up to the caller.
+        A timeout counts as not idle: the SGLang scheduler answers this request
+        between batches, and the first ones after startup can take over 5 s.
+        Other connection errors and HTTP failures bubble up to the caller.
         """
         if self.node_rank != 0:
             # Non-rank-0 nodes don't talk HTTP; defer to rank 0's verdict.
             return True
         url = f"http://{self.server_host}:{self.server_port}/v1/loads"
-        response = requests.get(url, timeout=timeout_s)
+        try:
+            response = requests.get(url, timeout=timeout_s)
+        except requests.ReadTimeout:
+            logger.warning("is_idle: %s did not answer within %.1fs, treating the engine as busy", url, timeout_s)
+            return False
         response.raise_for_status()
         body = response.json()
         if not isinstance(body, dict):

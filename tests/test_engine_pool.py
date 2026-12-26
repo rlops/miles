@@ -1,5 +1,7 @@
 """EnginePool: engine states, shrink ordering and draining."""
 
+from unittest import mock
+
 import pytest
 
 from miles.ray import engine_pool
@@ -105,6 +107,29 @@ def test_drain_timeout_keeps_the_memory_and_shrink_can_be_repeated(monkeypatch):
 
     engine.never_idle = False
     assert pool.shrink_engines([0]) == [0]
+
+
+def test_shrink_waits_for_an_engine_that_is_too_busy_to_answer(monkeypatch):
+    """The real idle check times out twice before the engine answers."""
+    sglang_engine = pytest.importorskip("miles.backends.sglang_utils.sglang_engine")
+    requests = sglang_engine.requests
+    idle = mock.Mock(**{"json.return_value": {"aggregate": {"total_reqs": 0}}})
+    get = mock.Mock(side_effect=[requests.ReadTimeout(), requests.ReadTimeout(), idle])
+    monkeypatch.setattr(requests, "get", get)
+
+    class BusyEngine(FakeEngine):
+        node_rank, server_host, server_port = 0, "127.0.0.1", 1
+
+        def handle_call(self, name, kwargs):
+            result = super().handle_call(name, kwargs)
+            return sglang_engine.SGLangEngine.is_idle(self) if name == "is_idle" else result
+
+    engine = BusyEngine()
+    pool = EnginePool([engine])
+    assert pool.shrink_engines([0]) == [0]
+    assert get.call_count == 3
+    assert engine.calls[-1] == "release_memory_occupation"
+    assert pool.get_engine_states([0]) == {0: "offloaded"}
 
 
 def test_shrink_does_not_release_memory_while_the_router_may_still_dispatch():
