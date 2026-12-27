@@ -355,6 +355,10 @@ def _build_pipeline(
         "TMS_INIT_ENABLE_CPU_BACKUP",
         "CUDA_DEVICE_MAX_CONNECTIONS",
         "NCCL_NVLS_ENABLE",
+        # _check_deferred_init only sees the driver's value. The engines read
+        # it in their own process, which does not inherit the driver's
+        # environment when Ray was started separately.
+        "MILES_INIT_DEFER_ADD_WORKER",
         # Resize-chain timeout knobs read inside the MilesCoordinator
         # actor process (rlops/rlix#35); without explicit forwarding a
         # driver-side export never reaches the actor on multi-node.

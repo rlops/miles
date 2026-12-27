@@ -180,6 +180,26 @@ class TestDualDriver(unittest.TestCase):
             os.environ["MILES_INIT_DEFER_ADD_WORKER"] = "1"
             check([0, 1], [1, 2])
 
+    def test_the_deferred_init_setting_is_passed_to_the_pipeline(self):
+        base = types.SimpleNamespace(exp_name="x", rollout_num_gpus_per_engine=1)
+        ray = mock.MagicMock()
+        with mock.patch.dict(os.environ, {"MILES_INIT_DEFER_ADD_WORKER": "1"}):
+            self._driver()._build_pipeline(
+                base_args=base,
+                pipeline_index=1,
+                train_mapping=[0],
+                infer_mapping=[0, 1],
+                orchestrator=mock.MagicMock(),
+                ray=ray,
+                MilesCoordinator=object,
+                MilesPipelineConfig=mock.MagicMock(),
+                get_coordinator_actor_name=str,
+                get_pipeline_namespace=str,
+                logger=mock.MagicMock(),
+            )
+        env_vars = ray.remote.return_value.options.call_args.kwargs["runtime_env"]["env_vars"]
+        self.assertEqual(env_vars["MILES_INIT_DEFER_ADD_WORKER"], "1")
+
 
 class TestSyncSessionPlanWireShape(unittest.TestCase):
     """F4 — SyncSessionPlan crosses the Ray boundary as a plain dict.
