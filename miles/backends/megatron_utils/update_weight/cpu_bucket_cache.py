@@ -144,7 +144,8 @@ class CPUBucketCache:
         Discards any prior step's data (single-ready-slot invariant).
         Validates that bucket sizes do not exceed
         ``max_bucket_size_bytes`` so the F10 startup capacity check
-        (S2 / S3a-2) holds at runtime too.
+        (S2 / S3a-2) holds at runtime too. A single tensor larger than
+        the limit cannot be split, so it is allowed as its own bucket.
 
         Atomic: the bucket-list write and the ``_cache_ready_step``
         advance happen in the same critical section so concurrent
@@ -153,11 +154,11 @@ class CPUBucketCache:
         """
         bucket_list = list(buckets)
         for entry in bucket_list:
-            if entry.size_bytes > self._max_bucket_size_bytes:
+            if entry.size_bytes > self._max_bucket_size_bytes and len(entry.params) > 1:
                 raise ValueError(
                     f"BucketEntry {entry.bucket_index} size {entry.size_bytes} exceeds "
                     f"max_bucket_size_bytes={self._max_bucket_size_bytes}; "
-                    f"reduce --miles-model-update-bucket-size-mb or split the bucket."
+                    f"raise --miles-model-update-bucket-size-mb or split the bucket."
                 )
         step_int = int(step)
         with self._lock:

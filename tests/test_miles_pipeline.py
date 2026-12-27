@@ -15,8 +15,10 @@ All tests use mocks so the file imports / parses cleanly on a CPU box.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -61,6 +63,19 @@ class TestCPUBucketCache(unittest.TestCase):
         # Current step lookup returns a shallow copy of the bucket list.
         self.assertEqual(len(cache.get_step(1)), 1)
 
+    def test_a_tensor_over_the_limit_gets_its_own_bucket(self):
+        m = self._module()
+        cache = m.CPUBucketCache(max_bucket_size_bytes=8)
+
+        def bucket(*names):
+            params = {name: torch.zeros(4) for name in names}
+            return m.BucketEntry(bucket_index=0, params=params, size_bytes=16 * len(names), element_count=4 * len(names))
+
+        cache.put_step(0, [bucket("embedding")])
+        self.assertEqual(len(cache.get_step(0)), 1)
+        with self.assertRaisesRegex(ValueError, "raise --miles-model-update-bucket-size-mb"):
+            cache.put_step(1, [bucket("a", "b")])
+
     def test_put_empty_step_advances_pointer_without_data(self):
         m = self._module()
         cache = m.CPUBucketCache(max_bucket_size_bytes=1024 * 1024)
@@ -83,6 +98,87 @@ class TestCPUBucketCache(unittest.TestCase):
                 size_bytes=16,
                 element_count=4,
             )
+
+
+class TestTrainLoopSave(unittest.TestCase):
+    """A checkpoint is saved while the pipeline still holds its GPUs."""
+
+    def _run(self, save_error=None):
+        from miles.utils.rlix_train_loop import run_async_train_loop
+
+        calls = []
+
+        def step(name, error=None):
+            async def _call(rollout_id, *args, **kwargs):
+                calls.append((name, rollout_id))
+                if error is not None:
+                    raise error
+
+            return _call
+
+        async def _generated():
+            return "data"
+
+        args = types.SimpleNamespace(save="/ckpt", save_interval=2, start_rollout_id=0, num_rollout=3)
+        # onload / offload are missing on purpose: the loop must not move the model itself.
+        train_group = types.SimpleNamespace(train=step("train"), save_model=step("save", save_error))
+        rollout_manager = mock.Mock()
+        rollout_manager.generate.remote = lambda rollout_id: _generated()
+        loop = run_async_train_loop(
+            args,
+            train_group=train_group,
+            rollout_manager=rollout_manager,
+            before_step=step("before"),
+            after_step=step("after"),
+            release_only=step("release_only"),
+        )
+        try:
+            asyncio.run(loop)
+        except RuntimeError as exc:
+            calls.append(str(exc))
+        return calls
+
+    def test_save_runs_before_the_gpus_are_given_back(self):
+        self.assertEqual(
+            self._run(),
+            [("before", 0), ("train", 0), ("after", 0)]
+            + [("before", 1), ("train", 1), ("save", 1), ("after", 1)]
+            + [("before", 2), ("train", 2), ("save", 2), ("after", 2)],
+        )
+
+    def test_a_failed_save_still_releases_the_gpus(self):
+        self.assertEqual(
+            self._run(RuntimeError("disk full"))[-3:], [("save", 1), ("release_only", 1), "disk full"]
+        )
+
+
+class TestDualDriver(unittest.TestCase):
+    def _driver(self):
+        with mock.patch.dict(os.environ, {"RLIX_CONTROL_PLANE": "rlix"}):
+            from examples.rlix import run_miles_dual
+
+        return run_miles_dual
+
+    def test_each_pipeline_saves_to_its_own_directory(self):
+        base = types.SimpleNamespace(exp_name="x", save="/ckpt", save_hf="/hf/{rollout_id}")
+        args = [self._driver()._per_pipeline_args(base, pipeline_index=i) for i in (1, 2)]
+        self.assertEqual([a.save for a in args], ["/ckpt/mp1", "/ckpt/mp2"])
+        self.assertEqual([a.save_hf for a in args], ["/hf/{rollout_id}/mp1", "/hf/{rollout_id}/mp2"])
+
+    def test_saving_stays_off_when_there_is_no_path(self):
+        base = types.SimpleNamespace(exp_name="x", save="", save_hf=None)
+        args = self._driver()._per_pipeline_args(base, pipeline_index=1)
+        self.assertEqual((args.save, args.save_hf), ("", None))
+
+    def test_shared_gpus_need_the_deferred_init(self):
+        check = self._driver()._check_deferred_init
+        with mock.patch.dict(os.environ):
+            os.environ.pop("MILES_INIT_DEFER_ADD_WORKER", None)
+            check([0, 1], [2, 3])
+            with self.assertRaisesRegex(RuntimeError, r"GPUs \[1\].*MILES_INIT_DEFER_ADD_WORKER=1"):
+                check([0, 1], [1, 2])
+            os.environ["MILES_INIT_DEFER_ADD_WORKER"] = "1"
+            check([0, 1], [1, 2])
 
 
 class TestSyncSessionPlanWireShape(unittest.TestCase):

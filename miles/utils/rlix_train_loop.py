@@ -62,10 +62,8 @@ async def run_async_train_loop(
           ``MilesPipeline.shutdown_hard`` via the driver
 
     ``save_model`` is invoked only when ``args.save`` is truthy; the
-    smoke runs pass ``--save ""`` to disable. The save is wrapped in an
-    explicit onload→save→offload bracket because ``after_step`` already
-    offloaded the train group, and Megatron ``save_model`` does not
-    onload internally.
+    smoke runs pass ``--save ""`` to disable. It runs before ``after_step``,
+    while the model is still loaded and the pipeline still holds its GPUs.
 
     ``eval`` is gated similarly; smoke runs do not exercise eval.
     """
@@ -158,6 +156,18 @@ async def run_async_train_loop(
             _log.info(
                 "[loop] rollout_id=%d step3: train_group.train done", rollout_id
             )
+            # Optional save (gated; smoke disables via --save ""). after_step
+            # offloads the model and gives the GPUs back, so save before it.
+            if getattr(args, "save", None) and should_run_periodic_action(
+                rollout_id,
+                args.save_interval,
+                num_rollout_per_epoch,
+                args.num_rollout,
+            ):
+                await train_group.save_model(
+                    rollout_id,
+                    force_sync=rollout_id == args.num_rollout - 1,
+                )
         except BaseException:
             train_failed = True
             _log.exception(
@@ -200,30 +210,13 @@ async def run_async_train_loop(
                     "[loop] rollout_id=%d step4: after_step done", rollout_id
                 )
 
-        # 5) Optional save (gated; smoke disables via --save "").
-        if getattr(args, "save", None):
-            if should_run_periodic_action(
-                rollout_id,
-                args.save_interval,
-                num_rollout_per_epoch,
-                args.num_rollout,
-            ):
-                await train_group.onload()
-                try:
-                    await train_group.save_model(
-                        rollout_id,
-                        force_sync=rollout_id == args.num_rollout - 1,
-                    )
-                finally:
-                    await train_group.offload()
-
-        # 6) Eval is intentionally skipped in rlix-mode smoke runs:
+        # 5) Eval is intentionally skipped in rlix-mode smoke runs:
         #    after_step has already offloaded the train group, and the
         #    Megatron eval path requires onloaded weights. Restoring
         #    eval needs an explicit onload→eval→offload bracket
         #    (M11.1 follow-up).
 
-        # 7) Dispatch the next rollout AFTER actor_train is released, so
+        # 6) Dispatch the next rollout AFTER actor_train is released, so
         #    the new rollout does not race for partial-overlap GPUs.
         if rollout_id + 1 < num_rollout:
             # Pre-signal scheduler demand for the next rollout BEFORE

@@ -190,6 +190,17 @@ def _overlap_pools_from_env(num_gpus_per_node: int) -> (
     return (p1_train, p1_infer), (p2_train, p2_infer)
 
 
+def _check_deferred_init(p1_gpus: list[int], p2_gpus: list[int]) -> None:
+    """Engines on a shared GPU must be offloaded after init, or the second
+    pipeline initializes on a GPU that the first one still occupies."""
+    shared = sorted(set(p1_gpus) & set(p2_gpus))
+    if shared and os.environ.get("MILES_INIT_DEFER_ADD_WORKER") != "1":
+        raise RuntimeError(
+            f"both pipelines use GPUs {shared}; set MILES_INIT_DEFER_ADD_WORKER=1 "
+            "so that they do not occupy them at the same time during init"
+        )
+
+
 def _per_pipeline_args(
     base_args,
     *,
@@ -211,6 +222,12 @@ def _per_pipeline_args(
         args.exp_name = f"{args.exp_name}-mp{pipeline_index}"
     else:
         args.exp_name = f"miles_dual_mp{pipeline_index}"
+
+    # Both pipelines get the same command line; without their own directory
+    # they overwrite each other's checkpoints.
+    for name in ("save", "save_hf"):
+        if path := getattr(args, name, None):
+            setattr(args, name, os.path.join(path, f"mp{pipeline_index}"))
 
     # Force fresh router allocation per pipeline; rollout.py's
     # _start_router calls find_available_port when sglang_router_port is
@@ -465,6 +482,8 @@ def main():
         topology_mode, num_gpus_per_node,
         p1_train, p1_infer, p2_train, p2_infer, overlap_shared,
     )
+
+    _check_deferred_init(p1_train + p1_infer, p2_train + p2_infer)
 
     # ---- 1. Connect to RLix; get the orchestrator. -----------------------
     orchestrator = rlix.init(create_if_missing=True)
