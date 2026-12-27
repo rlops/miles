@@ -652,9 +652,10 @@ class MegatronTrainRayActor(TrainRayActor):
 
         Called once at init Step 6.5 by ``RayTrainGroup.collect_cache_owner_roles``
         (iter 15) so the orchestrator can construct the cache_owner-actor
-        handle pair the :class:`MilesModelUpdateService` needs.
+        handle pair the :class:`MilesModelUpdateService` needs. Needs the
+        base :meth:`build_cpu_bucket_cache` to have run.
         """
-        return int(dist.get_rank()), bool(self._is_cache_owner_rank())
+        return int(dist.get_rank()), self._is_cache_owner
 
     def build_cpu_bucket_cache(self, step: int) -> int:
         """F4 build: gather HF-format weights into CPU buckets for `step`.
@@ -679,8 +680,14 @@ class MegatronTrainRayActor(TrainRayActor):
         from .update_weight.cpu_bucket_cache import BucketEntry
         from .update_weight.hf_weight_iterator_base import HfWeightIteratorBase
 
+        # save_model destroys the process groups, and the gather needs them.
+        if self.args.offload_train:
+            reload_process_groups()
+
         cache = self._ensure_cpu_bucket_cache()
-        is_owner = self._is_cache_owner_rank()
+        # Remember the role: it never changes, but it cannot be read while the
+        # model is offloaded, because the process groups are gone then.
+        is_owner = self._is_cache_owner = self._is_cache_owner_rank()
 
         # Construct the HF iterator the same way self.weight_updater does
         # internally, so the cache_owner sees identical name/shape/dtype
@@ -800,7 +807,7 @@ class MegatronTrainRayActor(TrainRayActor):
         data and may drive transport. The MilesModelUpdateService picks
         the right actor handle via report_cache_owner_role.
         """
-        if not self._is_cache_owner_rank():
+        if not self._is_cache_owner:
             raise RuntimeError(
                 "run_sync_session called on non-cache_owner rank "
                 f"({dist.get_rank()}); service.sync_selected_workers must "
