@@ -192,6 +192,17 @@ def test_shutdown_reaches_every_engine_even_if_one_fails(monkeypatch):
 # -- weight sync under load (rlix#42) ------------------------------------
 
 
+def test_an_engine_that_never_answers_does_not_block_the_pool(monkeypatch):
+    def _get(refs, timeout=None):
+        assert timeout is not None, "waits forever for an engine that is stuck"
+        raise engine_pool.ray.exceptions.GetTimeoutError("not ready")
+
+    pool = EnginePool([FakeEngine(), FakeEngine()])
+    monkeypatch.setattr(engine_pool.ray, "get", _get)
+    with pytest.raises(RuntimeError, match=r"unregister_from_router did not finish within 60s on engines \[1\]"):
+        pool.shrink_engines([1])
+
+
 def test_quiesce_closes_routing_and_drains_but_keeps_the_engine_active():
     engines = [FakeEngine(late_requests=1), FakeEngine()]
     pool = EnginePool(engines)
