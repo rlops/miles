@@ -570,6 +570,9 @@ def main():
             signal_demand=_signal_demand,
         )
         logger.info("[run_miles_dual] mp%d training loop complete pipeline_id=%s", idx, pid)
+        # The peer may still be training. Without this the rollout function keeps
+        # generating samples nobody uses, on GPUs the peer could have.
+        await pipe.finish.remote()
 
     async def _async_main():
         # F4 fix (m11-review.review-report.md §2): use create_task + wait(
